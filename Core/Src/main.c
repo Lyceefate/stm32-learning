@@ -48,11 +48,14 @@ TIM_HandleTypeDef htim8;
 UART_HandleTypeDef huart1;
 
 /* USER CODE BEGIN PV */
-float target_rpm = 100.0f;   // 目标转速
+float target_rpm = 65.0f;   // 目标转速
 float actual_rpm = 0.0f;    // 实际转速
 float kp = 20.0f;           // 先只调 P
 float ki = 0.3f;        // 积分增益
 float integral = 0.0f;  // 误差累加器
+float target_rpm_b = 100.0f;
+float actual_rpm_b = 0.0f;
+float integral_b = 0.0f;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -128,12 +131,14 @@ int main(void)
   {
     static uint32_t last_time  = 0;
     static int16_t  last_cnt   = 0;
+    static int16_t  last_cnt_b = 0;
     static uint32_t last_print = 0;
 
-    if (HAL_GetTick() - last_time >= 50)
+    if (HAL_GetTick() - last_time >= 50)          // 每 50ms 算一次
     {
       last_time = HAL_GetTick();
 
+      /* ---------- A 电机（TIM4 / CH1） ---------- */
       int16_t now_cnt = (int16_t)TIM4->CNT;
       int16_t delta   = now_cnt - last_cnt;
       last_cnt = now_cnt;
@@ -141,25 +146,41 @@ int main(void)
       actual_rpm = (float)delta / 1300.0f * (1000.0f / 50.0f) * 60.0f;
 
       float error = target_rpm - actual_rpm;
-
-      integral += error;                       // I：误差一点点攒
+      integral += error;
       if (integral > 5000.0f)  integral = 5000.0f;
       if (integral < -5000.0f) integral = -5000.0f;
 
-      float out = kp * error + ki * integral;  // P + I
-
+      float out = kp * error + ki * integral;
       if (out > 4199.0f) out = 4199.0f;
       if (out < 0.0f)    out = 0.0f;
-
       __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, (uint32_t)out);
+
+      /* ---------- B 电机（TIM8 / CH3） ---------- */
+      int16_t now_cnt_b = (int16_t)TIM8->CNT;
+      int16_t delta_b   = now_cnt_b - last_cnt_b;
+      last_cnt_b = now_cnt_b;
+
+      actual_rpm_b = (float)delta_b / 1300.0f * (1000.0f / 50.0f) * 60.0f;
+
+      float error_b = target_rpm_b - actual_rpm_b;
+      integral_b += error_b;
+      if (integral_b > 5000.0f)  integral_b = 5000.0f;
+      if (integral_b < -5000.0f) integral_b = -5000.0f;
+
+      float out_b = kp * error_b + ki * integral_b;
+      if (out_b > 4199.0f) out_b = 4199.0f;
+      if (out_b < 0.0f)    out_b = 0.0f;
+      __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_3, (uint32_t)out_b);
     }
 
-    if (HAL_GetTick() - last_print >= 500)
+    if (HAL_GetTick() - last_print >= 500)        // 每 500ms 打一行
     {
       last_print = HAL_GetTick();
-      printf("target=%d actual=%d pwm=%d\r\n",
+      printf("A: t=%d a=%d p=%d | B: t=%d a=%d p=%d\r\n",
              (int)target_rpm, (int)actual_rpm,
-             (int)__HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_1));
+             (int)__HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_1),
+             (int)target_rpm_b, (int)actual_rpm_b,
+             (int)__HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_3));
     }
 
     /* USER CODE END WHILE */
