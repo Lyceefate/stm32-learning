@@ -27,7 +27,13 @@
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-
+typedef struct {
+  float kp, ki, kd;
+  float integral;     // 误差累计
+  float last_error;   // 上次误差，给 D 用
+  float out_min, out_max;
+  float integral_max;
+} PID_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -50,12 +56,22 @@ UART_HandleTypeDef huart1;
 /* USER CODE BEGIN PV */
 float target_rpm = 65.0f;   // 目标转速
 float actual_rpm = 0.0f;    // 实际转速
-float kp = 20.0f;           // 先只调 P
-float ki = 0.3f;        // 积分增益
-float integral = 0.0f;  // 误差累加器
-float target_rpm_b = 100.0f;
+float target_rpm_b = 65.0f;
 float actual_rpm_b = 0.0f;
-float integral_b = 0.0f;
+
+PID_t pid_a = {
+  .kp = 20.0f, .ki = 0.3f, .kd = 0.0f,
+  .integral = 0.0f, .last_error = 0.0f,
+  .out_min = 0.0f, .out_max = 4199.0f,
+  .integral_max = 5000.0f,
+};
+
+PID_t pid_b = {
+  .kp = 20.0f, .ki = 0.3f, .kd = 0.0f,
+  .integral = 0.0f, .last_error = 0.0f,
+  .out_min = 0.0f, .out_max = 4199.0f,
+  .integral_max = 5000.0f,
+};
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -77,6 +93,24 @@ int __io_putchar(int ch)
   return ch;
 }
 
+
+float pid_calc(PID_t *p, float target, float actual)
+{
+  float error = target - actual;
+
+  p->integral += error;
+  if (p->integral >  p->integral_max) p->integral =  p->integral_max;
+  if (p->integral < -p->integral_max) p->integral = -p->integral_max;
+
+  float out = p->kp * error
+            + p->ki * p->integral
+            + p->kd * (error - p->last_error);
+  p->last_error = error;
+
+  if (out > p->out_max) out = p->out_max;
+  if (out < p->out_min) out = p->out_min;
+  return out;
+}
 /* USER CODE END 0 */
 
 /**
@@ -113,8 +147,6 @@ int main(void)
   MX_TIM4_Init();
   MX_TIM8_Init();
   /* USER CODE BEGIN 2 */
-  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, 840);   // 20% 占空比，慢一点
-  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_3, 0);
   HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1);
   HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_3);
   HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0, GPIO_PIN_SET);   // AIN1 = 1
@@ -134,46 +166,28 @@ int main(void)
     static int16_t  last_cnt_b = 0;
     static uint32_t last_print = 0;
 
-    if (HAL_GetTick() - last_time >= 50)          // 每 50ms 算一次
+    if (HAL_GetTick() - last_time >= 50)
     {
       last_time = HAL_GetTick();
 
-      /* ---------- A 电机（TIM4 / CH1） ---------- */
       int16_t now_cnt = (int16_t)TIM4->CNT;
       int16_t delta   = now_cnt - last_cnt;
       last_cnt = now_cnt;
-
       actual_rpm = (float)delta / 1300.0f * (1000.0f / 50.0f) * 60.0f;
 
-      float error = target_rpm - actual_rpm;
-      integral += error;
-      if (integral > 5000.0f)  integral = 5000.0f;
-      if (integral < -5000.0f) integral = -5000.0f;
-
-      float out = kp * error + ki * integral;
-      if (out > 4199.0f) out = 4199.0f;
-      if (out < 0.0f)    out = 0.0f;
-      __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, (uint32_t)out);
-
-      /* ---------- B 电机（TIM8 / CH3） ---------- */
       int16_t now_cnt_b = (int16_t)TIM8->CNT;
       int16_t delta_b   = now_cnt_b - last_cnt_b;
       last_cnt_b = now_cnt_b;
-
       actual_rpm_b = (float)delta_b / 1300.0f * (1000.0f / 50.0f) * 60.0f;
 
-      float error_b = target_rpm_b - actual_rpm_b;
-      integral_b += error_b;
-      if (integral_b > 5000.0f)  integral_b = 5000.0f;
-      if (integral_b < -5000.0f) integral_b = -5000.0f;
+      uint32_t out_a = (uint32_t)pid_calc(&pid_a, target_rpm,   actual_rpm);
+      uint32_t out_b = (uint32_t)pid_calc(&pid_b, target_rpm_b, actual_rpm_b);
 
-      float out_b = kp * error_b + ki * integral_b;
-      if (out_b > 4199.0f) out_b = 4199.0f;
-      if (out_b < 0.0f)    out_b = 0.0f;
-      __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_3, (uint32_t)out_b);
+      __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, out_a);
+      __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_3, out_b);
     }
 
-    if (HAL_GetTick() - last_print >= 500)        // 每 500ms 打一行
+    if (HAL_GetTick() - last_print >= 500)
     {
       last_print = HAL_GetTick();
       printf("A: t=%d a=%d p=%d | B: t=%d a=%d p=%d\r\n",
