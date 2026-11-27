@@ -48,7 +48,11 @@ TIM_HandleTypeDef htim8;
 UART_HandleTypeDef huart1;
 
 /* USER CODE BEGIN PV */
-
+float target_rpm = 100.0f;   // 目标转速
+float actual_rpm = 0.0f;    // 实际转速
+float kp = 20.0f;           // 先只调 P
+float ki = 0.3f;        // 积分增益
+float integral = 0.0f;  // 误差累加器
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -107,7 +111,7 @@ int main(void)
   MX_TIM8_Init();
   /* USER CODE BEGIN 2 */
   __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, 840);   // 20% 占空比，慢一点
-  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_3, 840);
+  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_3, 0);
   HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1);
   HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_3);
   HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0, GPIO_PIN_SET);   // AIN1 = 1
@@ -122,30 +126,45 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-    if (HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_4) == GPIO_PIN_RESET)   // 第一次读到低
-    {
-      HAL_Delay(20);                                             // 等 20ms，让机械抖动过去
-      if (HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_4) == GPIO_PIN_RESET) // 还是低，才算真按下
-      {
-        HAL_GPIO_TogglePin(GPIOF, GPIO_PIN_9);                   // DS0 翻转一次
+    static uint32_t last_time  = 0;
+    static int16_t  last_cnt   = 0;
+    static uint32_t last_print = 0;
 
-        while (HAL_GPIO_ReadPin(GPIOE, GPIO_PIN_4) == GPIO_PIN_RESET)
-        {
-          HAL_Delay(10);                                         // 死等松手，防止按住时疯狂翻转
-          printf("KEY0 pressed\r\n");
-        }
-      }
+    if (HAL_GetTick() - last_time >= 50)
+    {
+      last_time = HAL_GetTick();
+
+      int16_t now_cnt = (int16_t)TIM4->CNT;
+      int16_t delta   = now_cnt - last_cnt;
+      last_cnt = now_cnt;
+
+      actual_rpm = (float)delta / 1300.0f * (1000.0f / 50.0f) * 60.0f;
+
+      float error = target_rpm - actual_rpm;
+
+      integral += error;                       // I：误差一点点攒
+      if (integral > 5000.0f)  integral = 5000.0f;
+      if (integral < -5000.0f) integral = -5000.0f;
+
+      float out = kp * error + ki * integral;  // P + I
+
+      if (out > 4199.0f) out = 4199.0f;
+      if (out < 0.0f)    out = 0.0f;
+
+      __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, (uint32_t)out);
+    }
+
+    if (HAL_GetTick() - last_print >= 500)
+    {
+      last_print = HAL_GetTick();
+      printf("target=%d actual=%d pwm=%d\r\n",
+             (int)target_rpm, (int)actual_rpm,
+             (int)__HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_1));
     }
 
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
-    static int count = 0;
-    count++;
-    printf("count = %d\r\n", count);
-    printf("ENC_A=%d ENC_B=%d\r\n", (int16_t)TIM4->CNT, (int16_t)TIM8->CNT);
-    HAL_Delay(1000);
-
   }
   /* USER CODE END 3 */
 }
