@@ -215,14 +215,13 @@ int main(void)
       __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_3, out_b);
     }
 
-    if (HAL_GetTick() - last_print >= 500)
+    static uint32_t last_plot = 0;
+    if (HAL_GetTick() - last_plot >= 50)   // 50ms 发一帧，波形更顺
     {
-      last_print = HAL_GetTick();
-      printf("A: t=%d a=%d p=%d | B: t=%d a=%d p=%d\r\n",
+      last_plot = HAL_GetTick();
+      printf("%d,%d,%d\n",
              (int)target_rpm, (int)actual_rpm,
-             (int)__HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_1),
-             (int)target_rpm_b, (int)actual_rpm_b,
-             (int)__HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_3));
+             (int)__HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_1));
     }
     if (cmd_ready)
     {
