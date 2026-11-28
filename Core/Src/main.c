@@ -22,7 +22,8 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <stdio.h>
-
+#include <string.h>
+#include <stdlib.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -60,7 +61,10 @@ float target_rpm = 65.0f;   // 目标转速
 float actual_rpm = 0.0f;    // 实际转速
 float target_rpm_b = 65.0f;
 float actual_rpm_b = 0.0f;
-
+char    rx_buf[32];          // 收到的一行命令
+uint8_t rx_len = 0;          // 当前攒了几个字节
+uint8_t rx_byte = 0;         // 中断里收的单字节
+volatile uint8_t cmd_ready = 0;  // 收到一行了
 PID_t pid_a = {
   .kp = 20.0f, .ki = 0.3f, .kd = 0.0f,
   .integral = 0.0f, .last_error = 0.0f,
@@ -114,6 +118,25 @@ float pid_calc(PID_t *p, float target, float actual)
   if (out < p->out_min) out = p->out_min;
   return out;
 }
+void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
+{
+  if (huart->Instance == USART1)
+  {
+    if (rx_byte == '\r' || rx_byte == '\n')
+    {
+      if (rx_len > 0)
+      {
+        rx_buf[rx_len] = '\0';   // 字符串收尾
+        cmd_ready = 1;           // 告诉主循环：有一行了
+      }
+    }
+    else if (rx_len < 31)
+    {
+      rx_buf[rx_len++] = rx_byte;
+    }
+    HAL_UART_Receive_IT(&huart1, &rx_byte, 1);  // 重新武装，等下个字节
+  }
+}
 /* USER CODE END 0 */
 
 /**
@@ -159,6 +182,7 @@ int main(void)
   HAL_GPIO_WritePin(BIN2_GPIO_Port, BIN2_Pin, GPIO_PIN_RESET); // BIN2 = 0
   HAL_TIM_Encoder_Start(&htim4, TIM_CHANNEL_ALL);
   HAL_TIM_Encoder_Start(&htim8, TIM_CHANNEL_ALL);
+  HAL_UART_Receive_IT(&huart1, &rx_byte, 1);
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -200,7 +224,38 @@ int main(void)
              (int)target_rpm_b, (int)actual_rpm_b,
              (int)__HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_3));
     }
+    if (cmd_ready)
+    {
+      cmd_ready = 0;
 
+      if (strncmp(rx_buf, "speed ", 6) == 0)
+      {
+        float v = (float)atof(rx_buf + 6);
+        if (v >= 0.0f && v <= 200.0f)
+        {
+          target_rpm = v;
+          printf("OK speed=%d\r\n", (int)v);
+        }
+        else printf("ERR speed 0~200\r\n");
+      }
+      else if (strcmp(rx_buf, "led on") == 0)
+      {
+        HAL_GPIO_WritePin(LED0_GPIO_Port, LED0_Pin, GPIO_PIN_RESET);
+        printf("LED ON\r\n");
+      }
+      else if (strcmp(rx_buf, "led off") == 0)
+      {
+        HAL_GPIO_WritePin(LED0_GPIO_Port, LED0_Pin, GPIO_PIN_SET);
+        printf("LED OFF\r\n");
+      }
+      else if (strcmp(rx_buf, "help") == 0)
+      {
+        printf("cmds: speed <0-200> | led on | led off | help\r\n");
+      }
+      else printf("ERR: %s\r\n", rx_buf);
+
+      rx_len = 0;
+    }
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
