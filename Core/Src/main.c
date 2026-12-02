@@ -66,17 +66,17 @@ uint8_t rx_len = 0;          // 当前攒了几个字节
 uint8_t rx_byte = 0;         // 中断里收的单字节
 volatile uint8_t cmd_ready = 0;  // 收到一行了
 PID_t pid_a = {
-  .kp = 20.0f, .ki = 0.3f, .kd = 0.0f,
+  .kp = 20.0f, .ki = 0.45f, .kd = 0.0f,
   .integral = 0.0f, .last_error = 0.0f,
   .out_min = 0.0f, .out_max = 4199.0f,
-  .integral_max = 5000.0f,
+  .integral_max = 12000.0f,
 };
 
 PID_t pid_b = {
-  .kp = 20.0f, .ki = 0.3f, .kd = 0.0f,
+  .kp = 20.0f, .ki = 0.45f, .kd = 0.0f,
   .integral = 0.0f, .last_error = 0.0f,
   .out_min = 0.0f, .out_max = 4199.0f,
-  .integral_max = 5000.0f,
+  .integral_max = 12000.0f,
 };
 /* USER CODE END PV */
 
@@ -105,17 +105,20 @@ float pid_calc(PID_t *p, float target, float actual)
 {
   float error = target - actual;
 
-  p->integral += error;
-  if (p->integral >  p->integral_max) p->integral =  p->integral_max;
-  if (p->integral < -p->integral_max) p->integral = -p->integral_max;
+  // 先算“如果这次积分”会到多少，但不马上提交
+  float integral_next = p->integral + error;
+  if (integral_next >  p->integral_max) integral_next =  p->integral_max;
+  if (integral_next < -p->integral_max) integral_next = -p->integral_max;
 
   float out = p->kp * error
-            + p->ki * p->integral
+            + p->ki * integral_next
             + p->kd * (error - p->last_error);
   p->last_error = error;
 
-  if (out > p->out_max) out = p->out_max;
-  if (out < p->out_min) out = p->out_min;
+  if (out > p->out_max) { out = p->out_max; }                 // 饱和：这次积分不提交
+  else if (out < p->out_min) { out = p->out_min; }            // 饱和：这次积分不提交
+  else { p->integral = integral_next; }                       // 没饱和才把积分存进去
+
   return out;
 }
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
@@ -216,12 +219,14 @@ int main(void)
     }
 
     static uint32_t last_plot = 0;
-    if (HAL_GetTick() - last_plot >= 50)   // 50ms 发一帧，波形更顺
+    if (HAL_GetTick() - last_plot >= 50)
     {
       last_plot = HAL_GetTick();
-      printf("%d,%d,%d\n",
-             (int)target_rpm, (int)actual_rpm,
-             (int)__HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_1));
+      printf("%d,%d,%d,%d\n",
+             (int)target_rpm,
+             (int)actual_rpm,
+             (int)__HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_1),
+             (int)pid_a.integral);
     }
     if (cmd_ready)
     {
