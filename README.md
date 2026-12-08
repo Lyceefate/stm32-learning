@@ -50,8 +50,8 @@ help              # 命令列表
 ## 证据入口
 
 - `evidence/photos/` 接线实物
-- `evidence/plots/` 波形截图（P1 补）
-- `evidence/csv/` 原始遥测（P1 补）
+- `evidence/plots/` 阶跃波形截图与四通道机制图（run03）
+- `evidence/csv/` 原始遥测与同名 `.log`（3 次阶跃复测）
 - `docs/tests/证据盘点表.md` 现有/缺失证据一览
 
 ## 已知限制
