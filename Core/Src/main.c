@@ -222,13 +222,19 @@ int main(void)
     if (HAL_GetTick() - last_plot >= 50)
     {
       last_plot = HAL_GetTick();
-      printf("%d,%d,%d,%d,%d,%d\n",
+      /* actual 打一位小数：用整数拼出小数点，不依赖浮点 printf（新库默认不链） */
+      int32_t a10 = (int32_t)(actual_rpm * 10.0f + 0.5f);
+      int32_t b10 = (int32_t)(actual_rpm_b * 10.0f + 0.5f);
+      if (a10 < 0) a10 = 0;
+      if (b10 < 0) b10 = 0;
+
+      printf("%d,%d.%d,%d,%d,%d,%d.%d\n",
              (int)target_rpm,
-             (int)actual_rpm,
+             (int)(a10 / 10), (int)(a10 % 10),
              (int)__HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_1),
              (int)pid_a.integral,
              (int)target_rpm_b,
-             (int)actual_rpm_b);
+             (int)(b10 / 10), (int)(b10 % 10));
     }
     if (cmd_ready)
     {

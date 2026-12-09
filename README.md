@@ -21,7 +21,7 @@
 - 控制：位置式 PI（kp=20, ki=0.45, kd=0），输出 TIM2 CH1/CH3 的 CCR（0–4199，20 kHz）
 - 抗饱和：积分先算 `integral_next`，输出撞限幅就不提交；`integral_max=12000` 兜底
 - 测速：TIM4（A 电机）/ TIM8（B 电机）编码器模式，1300 计数/圈（实测标定）
-- 遥测：每 50 ms 打印 `target,actual,pwm,integral,target_b,actual_b`，SerialPlot 直接画；命令 `speed <rpm>` / `speedb <rpm>` 分别设 A/B 目标
+- 遥测：每 50 ms 打印 `target,actual,pwm,integral,target_b,actual_b`，actual 保留 1 位小数（v0.3 起），SerialPlot 直接画；命令 `speed <rpm>` / `speedb <rpm>` 分别设 A/B 目标
 - 命令：USART1 中断收字节 → 主循环解析 `speed <rpm>` / `led` / `help`
 
 ## 编译与下载
@@ -45,13 +45,14 @@ help              # 命令列表
 - 200 RPM 稳态：actual 200.4–201.9，pwm≈2440，integral 8307 不贴顶
 - 人为 `out_max=1200`：PWM 卡 1200，actual 稳 93，integral 横在 3681（抗饱和生效）
 - 轻载扰动（手指压轴 2–3 s）：actual 仍约 100，pwm 峰≈1400，integral 峰≈3100，松开回落
+- 稳态复核（v0.3 一位小数遥测，A=100/B=65，45 s / 899 帧）：A 100.00、B 64.99，integral 2826 不漂；此前 99.33/64.42 的「偏低 0.6」是 printf 整数截断伪影
 - 完整调参过程见工作区文档《调参记录表.md》（P2 抄进 `docs/tests/` 并改为仓库内链接）
 
 ## 证据入口
 
 - `evidence/photos/` 接线实物
 - `evidence/plots/` 阶跃波形截图与四通道机制图（run03）
-- `evidence/csv/` 原始遥测与同名 `.log`（3 次阶跃复测）
+- `evidence/csv/` 原始遥测与同名 `.log`（3 次阶跃复测、200 稳态、双电机异速、12-09 小数稳态复测）
 - `docs/tests/证据盘点表.md` 现有/缺失证据一览
 
 ## 已知限制
