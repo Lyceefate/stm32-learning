@@ -1,6 +1,6 @@
 # STM32F407 双电机闭环调速台
 
-> 一句话：用 STM32F407 的两路正交编码器 + TIM PWM 驱动两台 JGB37-520 直流减速电机，实现两路独立 PI 速度闭环，带积分抗饱和、串口命令行与 50 ms 四列遥测。
+> 一句话：用 STM32F407 的两路正交编码器 + TIM PWM 驱动两台 JGB37-520 直流减速电机，实现两路独立 PI 速度闭环，带积分抗饱和、串口命令行与 50 ms 六列遥测。
 
 ## 硬件
 
@@ -21,7 +21,7 @@
 - 控制：位置式 PI（kp=20, ki=0.45, kd=0），输出 TIM2 CH1/CH3 的 CCR（0–4199，20 kHz）
 - 抗饱和：积分先算 `integral_next`，输出撞限幅就不提交；`integral_max=12000` 兜底
 - 测速：TIM4（A 电机）/ TIM8（B 电机）编码器模式，1300 计数/圈（实测标定）
-- 遥测：每 50 ms 打印 `target,actual,pwm,integral`，SerialPlot 直接画
+- 遥测：每 50 ms 打印 `target,actual,pwm,integral,target_b,actual_b`，SerialPlot 直接画；命令 `speed <rpm>` / `speedb <rpm>` 分别设 A/B 目标
 - 命令：USART1 中断收字节 → 主循环解析 `speed <rpm>` / `led` / `help`
 
 ## 编译与下载

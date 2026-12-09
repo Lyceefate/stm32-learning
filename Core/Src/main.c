@@ -222,11 +222,13 @@ int main(void)
     if (HAL_GetTick() - last_plot >= 50)
     {
       last_plot = HAL_GetTick();
-      printf("%d,%d,%d,%d\n",
+      printf("%d,%d,%d,%d,%d,%d\n",
              (int)target_rpm,
              (int)actual_rpm,
              (int)__HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_1),
-             (int)pid_a.integral);
+             (int)pid_a.integral,
+             (int)target_rpm_b,
+             (int)actual_rpm_b);
     }
     if (cmd_ready)
     {
@@ -256,9 +258,20 @@ int main(void)
       {
         printf("cmds: speed <0-200> | led on | led off | help\r\n");
       }
+      else if (strncmp(rx_buf, "speedb ", 7) == 0)
+      {
+        float v = (float)atof(rx_buf + 7);
+        if (v >= 0.0f && v <= 200.0f)
+        {
+          target_rpm_b = v;
+          printf("OK speedb=%d\r\n", (int)v);
+        }
+        else printf("ERR speedb 0~200\r\n");
+      }
       else printf("ERR: %s\r\n", rx_buf);
 
       rx_len = 0;
+
     }
     /* USER CODE END WHILE */
 
