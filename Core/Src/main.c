@@ -35,6 +35,11 @@ typedef struct {
   float out_min, out_max;
   float integral_max;
 } PID_t;
+typedef struct {
+  uint32_t ms;      // 从什么时候开始“不转还硬推”
+  uint8_t  active;  // 1 = 保护中
+  float    probe;   // 保护期间的试探输出
+} StallGuard_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -80,6 +85,8 @@ PID_t pid_b = {
   .out_min = 0.0f, .out_max = 4199.0f,
   .integral_max = 12000.0f,
 };
+StallGuard_t sg_a = {0};
+StallGuard_t sg_b = {0};
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -122,6 +129,40 @@ float pid_calc(PID_t *p, float target, float actual)
   else { p->integral = integral_next; }                       // 没饱和才把积分存进去
 
   return out;
+}
+/* 失速保护：读数≈0 但输出已经很大（12V 断了/堵转）持续 1 s，
+   积分清零、输出按小斜坡试探起转，真转起来（actual≥5）就交回 PID。
+   返回 -1 = 不用管，正常走 pid_calc；返回 ≥0 = 这一帧用这个输出。 */
+float stall_guard(StallGuard_t *sg, PID_t *p, float actual, float pwm_now)
+{
+  if (sg->active)
+  {
+	  p->integral = 0.0f;              // 保护期间积分钉死，绝不让它涨
+    if (actual >= 5.0f)              // 电机真转起来了
+    {
+      sg->active = 0;
+      sg->ms = 0;
+      return -1.0f;
+    }
+    sg->probe += 50.0f;              // 不转就慢慢抬，越过启动死区
+    if (sg->probe > 1100.0f) sg->probe = 1100.0f;
+    return sg->probe;
+  }
+
+  if (actual < 1.0f && pwm_now > 600.0f)
+  {
+    if (sg->ms == 0) sg->ms = HAL_GetTick();
+    else if (HAL_GetTick() - sg->ms >= 1000)
+    {
+      sg->active = 1;
+      sg->probe  = 300.0f;
+      p->integral = 0.0f;
+      return sg->probe;
+    }
+  }
+  else sg->ms = 0;
+
+  return -1.0f;
 }
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
@@ -210,11 +251,19 @@ int main(void)
 	      actual_rpm   = Encoder_GetRpm(&enc_a);
 	      actual_rpm_b = Encoder_GetRpm(&enc_b);
 
-      uint32_t out_a = (uint32_t)pid_calc(&pid_a, target_rpm,   actual_rpm);
-      uint32_t out_b = (uint32_t)pid_calc(&pid_b, target_rpm_b, actual_rpm_b);
+	      uint32_t pwm_a_now = __HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_1);
+	      uint32_t pwm_b_now = __HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_3);
 
-      __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, out_a);
-      __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_3, out_b);
+	      float out_a = pid_calc(&pid_a, target_rpm,   actual_rpm);
+	      float out_b = pid_calc(&pid_b, target_rpm_b, actual_rpm_b);
+
+	      float hold_a = stall_guard(&sg_a, &pid_a, actual_rpm,   (float)pwm_a_now);
+	      float hold_b = stall_guard(&sg_b, &pid_b, actual_rpm_b, (float)pwm_b_now);
+	      if (hold_a >= 0.0f) out_a = hold_a;
+	      if (hold_b >= 0.0f) out_b = hold_b;
+
+	      __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, (uint32_t)out_a);
+	      __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_3, (uint32_t)out_b);
     }
 
     static uint32_t last_plot = 0;
