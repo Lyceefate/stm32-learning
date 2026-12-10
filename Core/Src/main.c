@@ -37,14 +37,15 @@ typedef struct {
 } PID_t;
 typedef struct {
   uint32_t ms;      // 从什么时候开始“不转还硬推”
-  uint8_t  active;  // 1 = 保护中
-  float    probe;   // 保护期间的试探输出
+  uint8_t  active;  // 1 = 恢复软启动中
+  uint8_t  ok_cnt;  // 连续几帧到 70% 目标
 } StallGuard_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
 /* USER CODE BEGIN PD */
-
+#define RPM_TO_PWM     12.7f   /* 空载标定：1 RPM 约 12.7 个 pwm（65→840、100→1268） */
+#define RESTART_RATIO  0.7f    /* 软启动把转速带到目标的 70% 再交回 PID */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -130,34 +131,49 @@ float pid_calc(PID_t *p, float target, float actual)
 
   return out;
 }
-/* 失速保护：读数≈0 但输出已经很大（12V 断了/堵转）持续 1 s，
-   积分清零、输出按小斜坡试探起转，真转起来（actual≥5）就交回 PID。
-   返回 -1 = 不用管，正常走 pid_calc；返回 ≥0 = 这一帧用这个输出。 */
-float stall_guard(StallGuard_t *sg, PID_t *p, float actual, float pwm_now)
+/* 失速保护：读数≈0 但输出已经很大（12V 断了/堵转）持续 1 s →
+   进入恢复软启动：输出先固定成目标稳态占空比（只会一阶爬到目标，不会冲），
+   等 actual 到目标的 70% 且连续 3 帧，就按交接瞬间的输出反算积分，平滑交回 PID。
+   （等 12V 电源检测接进来，这里拆成 断电 / 恢复 / 正常 / 故障 四个判据） */
+float stall_guard(StallGuard_t *sg, PID_t *p, float target, float actual, float pwm_now)
 {
   if (sg->active)
   {
-	  p->integral = 0.0f;              // 保护期间积分钉死，绝不让它涨
-    if (actual >= 5.0f)              // 电机真转起来了
+    if (target < 1.0f)                       /* 目标为 0：直接停 */
     {
-      sg->active = 0;
-      sg->ms = 0;
-      return -1.0f;
+      sg->active = 0; sg->ok_cnt = 0; sg->ms = 0;
+      p->integral = 0.0f;
+      return 0.0f;
     }
-    sg->probe += 50.0f;              // 不转就慢慢抬，越过启动死区
-    if (sg->probe > 1100.0f) sg->probe = 1100.0f;
-    return sg->probe;
+
+    if (actual >= RESTART_RATIO * target) sg->ok_cnt++;
+    else                                  sg->ok_cnt = 0;
+
+    if (sg->ok_cnt >= 3)                     /* 到 70% 目标，连续 3 帧 → 反算积分接管 */
+    {
+      float err  = target - actual;
+      float want = RPM_TO_PWM * target;      /* 这一刻希望保持的输出 */
+      float I    = (want - p->kp * err) / p->ki;
+      if (I < 0.0f) I = 0.0f;
+      if (I > p->integral_max) I = p->integral_max;
+      p->integral  = I;
+      p->last_error = err;
+      sg->active = 0; sg->ok_cnt = 0; sg->ms = 0;
+      return want;                           /* 这一帧仍用软启动输出，下一帧才交给 PID */
+    }
+
+    p->integral = 0.0f;                      /* 软启动期间积分不进也不涨 */
+    return RPM_TO_PWM * target;
   }
 
-  if (actual < 1.0f && pwm_now > 600.0f)
+  if (actual < 1.0f && pwm_now > 600.0f)     /* 有电但不转：等 1 s 确认 */
   {
     if (sg->ms == 0) sg->ms = HAL_GetTick();
     else if (HAL_GetTick() - sg->ms >= 1000)
     {
-      sg->active = 1;
-      sg->probe  = 300.0f;
+      sg->active = 1; sg->ok_cnt = 0;
       p->integral = 0.0f;
-      return sg->probe;
+      return RPM_TO_PWM * target;
     }
   }
   else sg->ms = 0;
@@ -257,8 +273,8 @@ int main(void)
 	      float out_a = pid_calc(&pid_a, target_rpm,   actual_rpm);
 	      float out_b = pid_calc(&pid_b, target_rpm_b, actual_rpm_b);
 
-	      float hold_a = stall_guard(&sg_a, &pid_a, actual_rpm,   (float)pwm_a_now);
-	      float hold_b = stall_guard(&sg_b, &pid_b, actual_rpm_b, (float)pwm_b_now);
+	      float hold_a = stall_guard(&sg_a, &pid_a, target_rpm,   actual_rpm,   (float)pwm_a_now);
+	      float hold_b = stall_guard(&sg_b, &pid_b, target_rpm_b, actual_rpm_b, (float)pwm_b_now);
 	      if (hold_a >= 0.0f) out_a = hold_a;
 	      if (hold_b >= 0.0f) out_b = hold_b;
 
