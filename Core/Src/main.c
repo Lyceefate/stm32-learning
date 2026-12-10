@@ -18,7 +18,7 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
-
+#include "encoder.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <stdio.h>
@@ -61,6 +61,8 @@ float target_rpm = 65.0f;   // 目标转速
 float actual_rpm = 0.0f;    // 实际转速
 float target_rpm_b = 65.0f;
 float actual_rpm_b = 0.0f;
+Encoder_t enc_a;   /* A 电机 = TIM4 */
+Encoder_t enc_b;   /* B 电机 = TIM8 */
 char    rx_buf[32];          // 收到的一行命令
 uint8_t rx_len = 0;          // 当前攒了几个字节
 uint8_t rx_byte = 0;         // 中断里收的单字节
@@ -177,6 +179,10 @@ int main(void)
   MX_TIM8_Init();
   MX_ADC1_Init();
   /* USER CODE BEGIN 2 */
+  /* 先把两路 CCR 清零再使能：TIM2 的初值 Pulse=2100，直接 Start 会让电机
+     在第一次控制周期之前就被灌 50% 占空比（启动冲高的隐患） */
+  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, 0);
+  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_3, 0);
   HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1);
   HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_3);
   HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0, GPIO_PIN_SET);   // AIN1 = 1
@@ -185,6 +191,9 @@ int main(void)
   HAL_GPIO_WritePin(BIN2_GPIO_Port, BIN2_Pin, GPIO_PIN_RESET); // BIN2 = 0
   HAL_TIM_Encoder_Start(&htim4, TIM_CHANNEL_ALL);
   HAL_TIM_Encoder_Start(&htim8, TIM_CHANNEL_ALL);
+  Encoder_Init(&enc_a, &htim4);
+  Encoder_Init(&enc_b, &htim8);
+  uint32_t last_time = HAL_GetTick();   /* 首帧 dt 从这一刻算，保证是完整 50 ms */
   HAL_UART_Receive_IT(&huart1, &rx_byte, 1);
   /* USER CODE END 2 */
 
@@ -192,24 +201,14 @@ int main(void)
   /* USER CODE BEGIN WHILE */
   while (1)
   {
-    static uint32_t last_time  = 0;
-    static int16_t  last_cnt   = 0;
-    static int16_t  last_cnt_b = 0;
-    static uint32_t last_print = 0;
 
-    if (HAL_GetTick() - last_time >= 50)
-    {
-      last_time = HAL_GetTick();
-
-      int16_t now_cnt = (int16_t)TIM4->CNT;
-      int16_t delta   = now_cnt - last_cnt;
-      last_cnt = now_cnt;
-      actual_rpm = (float)delta / 1300.0f * (1000.0f / 50.0f) * 60.0f;
-
-      int16_t now_cnt_b = (int16_t)TIM8->CNT;
-      int16_t delta_b   = now_cnt_b - last_cnt_b;
-      last_cnt_b = now_cnt_b;
-      actual_rpm_b = (float)delta_b / 1300.0f * (1000.0f / 50.0f) * 60.0f;
+	    if (HAL_GetTick() - last_time >= 50)
+	    {
+	      last_time = HAL_GetTick();
+	      Encoder_Update(&enc_a, 0.05f);
+	      Encoder_Update(&enc_b, 0.05f);
+	      actual_rpm   = Encoder_GetRpm(&enc_a);
+	      actual_rpm_b = Encoder_GetRpm(&enc_b);
 
       uint32_t out_a = (uint32_t)pid_calc(&pid_a, target_rpm,   actual_rpm);
       uint32_t out_b = (uint32_t)pid_calc(&pid_b, target_rpm_b, actual_rpm_b);
@@ -273,6 +272,12 @@ int main(void)
           printf("OK speedb=%d\r\n", (int)v);
         }
         else printf("ERR speedb 0~200\r\n");
+      }
+      else if (strcmp(rx_buf, "reboot") == 0)
+      {
+        printf("reboot\r\n");
+        HAL_Delay(20);
+        NVIC_SystemReset();
       }
       else printf("ERR: %s\r\n", rx_buf);
 
