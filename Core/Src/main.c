@@ -19,6 +19,7 @@
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
 #include "encoder.h"
+#include "motor.h"
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <stdio.h>
@@ -88,6 +89,8 @@ PID_t pid_b = {
 };
 StallGuard_t sg_a = {0};
 StallGuard_t sg_b = {0};
+Motor_t motor_a = { &htim2, TIM_CHANNEL_1, GPIOB, GPIO_PIN_0, GPIO_PIN_1, 4199 };
+Motor_t motor_b = { &htim2, TIM_CHANNEL_3, GPIOB, BIN1_Pin, BIN2_Pin, 4199 };
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -236,16 +239,9 @@ int main(void)
   MX_TIM8_Init();
   MX_ADC1_Init();
   /* USER CODE BEGIN 2 */
-  /* 先把两路 CCR 清零再使能：TIM2 的初值 Pulse=2100，直接 Start 会让电机
-     在第一次控制周期之前就被灌 50% 占空比（启动冲高的隐患） */
-  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, 0);
-  __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_3, 0);
-  HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_1);
-  HAL_TIM_PWM_Start(&htim2, TIM_CHANNEL_3);
-  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_0, GPIO_PIN_SET);   // AIN1 = 1
-  HAL_GPIO_WritePin(GPIOB, GPIO_PIN_1, GPIO_PIN_RESET); // AIN2 = 0
-  HAL_GPIO_WritePin(BIN1_GPIO_Port, BIN1_Pin, GPIO_PIN_SET);   // BIN1 = 1
-  HAL_GPIO_WritePin(BIN2_GPIO_Port, BIN2_Pin, GPIO_PIN_RESET); // BIN2 = 0
+  /* 方向默认正转、CCR 清 0、启动 PWM（原来散在这儿的四行都收进 motor 模块） */
+  Motor_Init(&motor_a);
+  Motor_Init(&motor_b);
   HAL_TIM_Encoder_Start(&htim4, TIM_CHANNEL_ALL);
   HAL_TIM_Encoder_Start(&htim8, TIM_CHANNEL_ALL);
   Encoder_Init(&enc_a, &htim4);
@@ -278,8 +274,8 @@ int main(void)
 	      if (hold_a >= 0.0f) out_a = hold_a;
 	      if (hold_b >= 0.0f) out_b = hold_b;
 
-	      __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_1, (uint32_t)out_a);
-	      __HAL_TIM_SET_COMPARE(&htim2, TIM_CHANNEL_3, (uint32_t)out_b);
+	      Motor_SetDuty(&motor_a, (int16_t)out_a);
+	      Motor_SetDuty(&motor_b, (int16_t)out_b);
     }
 
     static uint32_t last_plot = 0;
