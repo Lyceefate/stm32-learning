@@ -18,13 +18,15 @@
 /* USER CODE END Header */
 /* Includes ------------------------------------------------------------------*/
 #include "main.h"
-#include "encoder.h"
-#include "motor.h"
+
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
+#include "encoder.h"
+#include "motor.h"
+#include "power.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -91,6 +93,9 @@ StallGuard_t sg_a = {0};
 StallGuard_t sg_b = {0};
 Motor_t motor_a = { &htim2, TIM_CHANNEL_1, GPIOB, GPIO_PIN_0, GPIO_PIN_1, 4199 };
 Motor_t motor_b = { &htim2, TIM_CHANNEL_3, GPIOB, BIN1_Pin, BIN2_Pin, 4199 };
+Power_t  pwr;             /* 12V 电源状态机 */
+uint16_t raw12_now = 0;   /* 最近一次 12V 原始值 */
+uint16_t rawtemp_now = 0; /* 最近一次温度原始值 */
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -169,18 +174,10 @@ float stall_guard(StallGuard_t *sg, PID_t *p, float target, float actual, float 
     return RPM_TO_PWM * target;
   }
 
-  if (actual < 1.0f && pwm_now > 600.0f)     /* 有电但不转：等 1 s 确认 */
-  {
-    if (sg->ms == 0) sg->ms = HAL_GetTick();
-    else if (HAL_GetTick() - sg->ms >= 1000)
-    {
-      sg->active = 1; sg->ok_cnt = 0;
-      p->integral = 0.0f;
-      return RPM_TO_PWM * target;
-    }
-  }
-  else sg->ms = 0;
-
+  /* 触发条件搬到 power 模块的故障判据（有电、actual≈0、pwm>600 持续 1s → FAULT）。
+     这里只保留软启动执行，sg->active 由主循环在「恢复供电」时置 1。 */
+  (void)actual;
+  (void)pwm_now;
   return -1.0f;
 }
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
@@ -246,6 +243,7 @@ int main(void)
   HAL_TIM_Encoder_Start(&htim8, TIM_CHANNEL_ALL);
   Encoder_Init(&enc_a, &htim4);
   Encoder_Init(&enc_b, &htim8);
+  Power_Init(&pwr);
   uint32_t last_time = HAL_GetTick();   /* 首帧 dt 从这一刻算，保证是完整 50 ms */
   HAL_UART_Receive_IT(&huart1, &rx_byte, 1);
   /* USER CODE END 2 */
@@ -265,17 +263,38 @@ int main(void)
 
 	      uint32_t pwm_a_now = __HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_1);
 	      uint32_t pwm_b_now = __HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_3);
-
-	      float out_a = pid_calc(&pid_a, target_rpm,   actual_rpm);
-	      float out_b = pid_calc(&pid_b, target_rpm_b, actual_rpm_b);
-
-	      float hold_a = stall_guard(&sg_a, &pid_a, target_rpm,   actual_rpm,   (float)pwm_a_now);
-	      float hold_b = stall_guard(&sg_b, &pid_b, target_rpm_b, actual_rpm_b, (float)pwm_b_now);
-	      if (hold_a >= 0.0f) out_a = hold_a;
-	      if (hold_b >= 0.0f) out_b = hold_b;
-
-	      Motor_SetDuty(&motor_a, (int16_t)out_a);
-	      Motor_SetDuty(&motor_b, (int16_t)out_b);
+	      Power_ReadAdc(&hadc1, &raw12_now, &rawtemp_now);
+	      Power_Update(&pwr, raw12_now, target_rpm, actual_rpm, (float)pwm_a_now);
+	      if (pwr.state == PWR_FAULT)
+	      {
+	        Motor_Stop(&motor_a, 1);          /* 有电堵转：刹车锁死，等 reset */
+	        Motor_Stop(&motor_b, 1);
+	      }
+	      else if (pwr.state == PWR_CUT)
+	      {
+	        Motor_Stop(&motor_a, 0);          /* 没电：滑行 + 冻结积分 */
+	        Motor_Stop(&motor_b, 0);
+	        pid_a.integral = 0.0f;
+	        pid_b.integral = 0.0f;
+	      }
+	      else
+	      {
+	        if (Power_TakeRestart(&pwr))      /* 刚恢复供电：软启动接管 */
+	        {
+	          sg_a.active = 1; sg_a.ok_cnt = 0; sg_a.ms = 0;
+	          sg_b.active = 1; sg_b.ok_cnt = 0; sg_b.ms = 0;
+	          pid_a.integral = 0.0f;
+	          pid_b.integral = 0.0f;
+	        }
+	        float out_a = pid_calc(&pid_a, target_rpm,   actual_rpm);
+	        float out_b = pid_calc(&pid_b, target_rpm_b, actual_rpm_b);
+	        float hold_a = stall_guard(&sg_a, &pid_a, target_rpm,   actual_rpm,   (float)pwm_a_now);
+	        float hold_b = stall_guard(&sg_b, &pid_b, target_rpm_b, actual_rpm_b, (float)pwm_b_now);
+	        if (hold_a >= 0.0f) out_a = hold_a;
+	        if (hold_b >= 0.0f) out_b = hold_b;
+	        Motor_SetDuty(&motor_a, (int16_t)out_a);
+	        Motor_SetDuty(&motor_b, (int16_t)out_b);
+	      }
     }
 
     static uint32_t last_plot = 0;
@@ -288,13 +307,14 @@ int main(void)
       if (a10 < 0) a10 = 0;
       if (b10 < 0) b10 = 0;
 
-      printf("%d,%d.%d,%d,%d,%d,%d.%d\n",
+      printf("%d,%d.%d,%d,%d,%d,%d.%d,%d\n",
              (int)target_rpm,
              (int)(a10 / 10), (int)(a10 % 10),
              (int)__HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_1),
              (int)pid_a.integral,
              (int)target_rpm_b,
-             (int)(b10 / 10), (int)(b10 % 10));
+             (int)(b10 / 10), (int)(b10 % 10),
+             (int)pwr.state);
     }
     if (cmd_ready)
     {
@@ -302,13 +322,17 @@ int main(void)
 
       if (strncmp(rx_buf, "speed ", 6) == 0)
       {
-        float v = (float)atof(rx_buf + 6);
-        if (v >= 0.0f && v <= 200.0f)
+        if (pwr.state == PWR_FAULT) printf("ERR fault, send reset\r\n");
+        else
         {
-          target_rpm = v;
-          printf("OK speed=%d\r\n", (int)v);
+          float v = (float)atof(rx_buf + 6);
+          if (v >= 0.0f && v <= 200.0f)
+          {
+            target_rpm = v;
+            printf("OK speed=%d\r\n", (int)v);
+          }
+          else printf("ERR speed 0~200\r\n");
         }
-        else printf("ERR speed 0~200\r\n");
       }
       else if (strcmp(rx_buf, "led on") == 0)
       {
@@ -322,9 +346,12 @@ int main(void)
       }
       else if (strcmp(rx_buf, "help") == 0)
       {
-        printf("cmds: speed <0-200> | led on | led off | help\r\n");
+    	  printf("cmds: speed <0-200> | speedb <0-200> | reset | reboot | led on | led off | help\r\n");
       }
       else if (strncmp(rx_buf, "speedb ", 7) == 0)
+    {
+      if (pwr.state == PWR_FAULT) printf("ERR fault, send reset\r\n");
+      else
       {
         float v = (float)atof(rx_buf + 7);
         if (v >= 0.0f && v <= 200.0f)
@@ -334,6 +361,17 @@ int main(void)
         }
         else printf("ERR speedb 0~200\r\n");
       }
+    }
+      else if (strcmp(rx_buf, "reset") == 0)
+       {
+         Power_Reset(&pwr);
+         target_rpm   = 0.0f;
+         target_rpm_b = 0.0f;
+         pid_a.integral = 0.0f;
+         pid_b.integral = 0.0f;
+         sg_a.active = 0; sg_b.active = 0;
+         printf("OK reset\r\n");
+       }
       else if (strcmp(rx_buf, "reboot") == 0)
       {
         printf("reboot\r\n");
@@ -349,22 +387,13 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
 
-  static uint32_t last_adc = 0;
-  if (HAL_GetTick() - last_adc >= 500)
-  {
-    last_adc = HAL_GetTick();
-
-    HAL_ADC_Start(&hadc1);
-    if (HAL_ADC_PollForConversion(&hadc1, 100) == HAL_OK)
+    static uint32_t last_adc = 0;
+    if (HAL_GetTick() - last_adc >= 500)
     {
-      uint16_t raw  = HAL_ADC_GetValue(&hadc1);
-      float    volt = (float)raw / 4095.0f * 3.3f;
-      float    temp = (volt - 0.76f) / 0.0025f + 25.0f;
-      printf("TEMP raw=%d, %d.%d C\r\n", raw, (int)temp, (int)((temp - (int)temp) * 10));
+      last_adc = HAL_GetTick();
+      printf("PWR raw12v=%d rawtemp=%d st=%s\r\n", raw12_now, rawtemp_now, Power_StateName(&pwr));
     }
-    HAL_ADC_Stop(&hadc1);
-  }
-  }
+    }
   /* USER CODE END 3 */
 }
 
@@ -436,13 +465,13 @@ static void MX_ADC1_Init(void)
   hadc1.Instance = ADC1;
   hadc1.Init.ClockPrescaler = ADC_CLOCK_SYNC_PCLK_DIV4;
   hadc1.Init.Resolution = ADC_RESOLUTION_12B;
-  hadc1.Init.ScanConvMode = DISABLE;
+  hadc1.Init.ScanConvMode = ENABLE;
   hadc1.Init.ContinuousConvMode = DISABLE;
   hadc1.Init.DiscontinuousConvMode = DISABLE;
   hadc1.Init.ExternalTrigConvEdge = ADC_EXTERNALTRIGCONVEDGE_NONE;
   hadc1.Init.ExternalTrigConv = ADC_SOFTWARE_START;
   hadc1.Init.DataAlign = ADC_DATAALIGN_RIGHT;
-  hadc1.Init.NbrOfConversion = 1;
+  hadc1.Init.NbrOfConversion = 2;
   hadc1.Init.DMAContinuousRequests = DISABLE;
   hadc1.Init.EOCSelection = ADC_EOC_SINGLE_CONV;
   if (HAL_ADC_Init(&hadc1) != HAL_OK)
@@ -452,9 +481,18 @@ static void MX_ADC1_Init(void)
 
   /** Configure for the selected ADC regular channel its corresponding rank in the sequencer and its sample time.
   */
-  sConfig.Channel = ADC_CHANNEL_TEMPSENSOR;
+  sConfig.Channel = ADC_CHANNEL_12;
   sConfig.Rank = 1;
   sConfig.SamplingTime = ADC_SAMPLETIME_480CYCLES;
+  if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
+  {
+    Error_Handler();
+  }
+
+  /** Configure for the selected ADC regular channel its corresponding rank in the sequencer and its sample time.
+  */
+  sConfig.Channel = ADC_CHANNEL_TEMPSENSOR;
+  sConfig.Rank = 2;
   if (HAL_ADC_ConfigChannel(&hadc1, &sConfig) != HAL_OK)
   {
     Error_Handler();
@@ -510,7 +548,7 @@ static void MX_TIM2_Init(void)
     Error_Handler();
   }
   sConfigOC.OCMode = TIM_OCMODE_PWM1;
-  sConfigOC.Pulse = 2100;
+  sConfigOC.Pulse = 0;
   sConfigOC.OCPolarity = TIM_OCPOLARITY_HIGH;
   sConfigOC.OCFastMode = TIM_OCFAST_DISABLE;
   if (HAL_TIM_PWM_ConfigChannel(&htim2, &sConfigOC, TIM_CHANNEL_1) != HAL_OK)
