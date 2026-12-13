@@ -13,12 +13,11 @@
 #define PWR_RAW_OK        2400u   /* > 额定 90%：判定有电 */
 #define PWR_CUT_FRAMES    2u      /* 连续 2 帧（100 ms）确认断电 */
 #define PWR_OK_FRAMES     3u      /* 连续 3 帧（150 ms）确认恢复 */
-#define PWR_FAULT_MS      1000u   /* 有电但不转持续 1 s：判定故障 */
+#define MOTOR_FAULT_MS  1000u  /* 单轴故障确认时间，ms */
 
 typedef enum {
-  PWR_NORMAL = 0,   /* 有电，正常闭环 */
-  PWR_CUT,          /* 断电：停机 + 冻结积分 */
-  PWR_FAULT         /* 有电但转不动：刹车锁死，等 reset 命令 */
+  PWR_NORMAL = 0,   /* 供电正常 */
+  PWR_CUT           /* 公共12V断电 */
 } PowerState_t;
 
 typedef struct {
@@ -26,15 +25,27 @@ typedef struct {
   uint16_t raw;         /* 最近一次 12V raw */
   uint8_t  cut_cnt;     /* 连续低电帧计数 */
   uint8_t  ok_cnt;      /* 连续有电帧计数 */
-  uint32_t fault_ms;    /* 堵转起始 tick，0 = 未计时 */
   uint8_t  restart_req; /* 1 = 刚从 CUT 回来，需要走软启动 */
 } Power_t;
-
+/* 单轴电机故障检测 */
+typedef struct {
+  uint8_t  locked;      /* 0=正常，1=故障锁定 */
+  uint8_t  timing;      /* 0=未计时，1=正在计时 */
+  uint32_t start_ms;    /* 异常出现的起始时间 */
+} MotorFault_t;
 void        Power_Init(Power_t *p);
 void        Power_ReadAdc(ADC_HandleTypeDef *h, uint16_t *raw12, uint16_t *rawtemp);
-void        Power_Update(Power_t *p, uint16_t raw, float target, float actual, float pwm);
+void Power_Update(Power_t *p, uint16_t raw);
 uint8_t     Power_TakeRestart(Power_t *p);      /* 取走 restart 标志，取过即清 0 */
-void        Power_Reset(Power_t *p);            /* reset 命令：FAULT 解锁 */
 const char *Power_StateName(Power_t *p);
+/* 单轴电机故障检测接口 */
+void MotorFault_Init(MotorFault_t *f);
 
+void MotorFault_Update(MotorFault_t *f,
+                       uint16_t raw,
+                       float target,
+                       float actual,
+                       float pwm);
+
+void MotorFault_Reset(MotorFault_t *f);
 #endif

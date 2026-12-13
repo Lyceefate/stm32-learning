@@ -49,6 +49,7 @@ typedef struct {
 /* USER CODE BEGIN PD */
 #define RPM_TO_PWM     12.7f   /* 空载标定：1 RPM 约 12.7 个 pwm（65→840、100→1268） */
 #define RESTART_RATIO  0.7f    /* 软启动把转速带到目标的 70% 再交回 PID */
+#define FAULT_TEST_ENABLE  1
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -93,9 +94,17 @@ StallGuard_t sg_a = {0};
 StallGuard_t sg_b = {0};
 Motor_t motor_a = { &htim2, TIM_CHANNEL_1, GPIOB, GPIO_PIN_0, GPIO_PIN_1, 4199 };
 Motor_t motor_b = { &htim2, TIM_CHANNEL_3, GPIOB, BIN1_Pin, BIN2_Pin, 4199 };
-Power_t  pwr;             /* 12V 电源状态机 */
-uint16_t raw12_now = 0;   /* 最近一次 12V 原始值 */
-uint16_t rawtemp_now = 0; /* 最近一次温度原始值 */
+Power_t pwr;              /* 公共12V电源状态机 */
+
+MotorFault_t fault_a;     /* A轴故障状态 */
+MotorFault_t fault_b;     /* B轴故障状态 */
+#if FAULT_TEST_ENABLE
+static uint8_t test_fault_a = 0;
+static uint8_t test_fault_b = 0;
+#endif
+
+uint16_t raw12_now = 0;
+uint16_t rawtemp_now = 0;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
@@ -180,6 +189,41 @@ float stall_guard(StallGuard_t *sg, PID_t *p, float target, float actual, float 
   (void)pwm_now;
   return -1.0f;
 }
+/* 单轴复位：停机、清目标、清控制器状态、解除故障 */
+static void Axis_Reset(Motor_t *motor,
+                       MotorFault_t *fault,
+                       PID_t *pid,
+                       StallGuard_t *sg,
+                       float *target)
+{
+  /* 立即停止该轴输出 */
+  Motor_Stop(motor, 0);
+
+  /* 目标转速归零 */
+  *target = 0.0f;
+
+  /* 清除PI历史状态 */
+  pid->integral = 0.0f;
+  pid->last_error = 0.0f;
+
+  /* 清除软启动状态 */
+  sg->active = 0;
+  sg->ok_cnt = 0;
+  sg->ms = 0;
+
+  /* 解除故障锁定 */
+  MotorFault_Reset(fault);
+#if FAULT_TEST_ENABLE
+if (fault == &fault_a)
+{
+  test_fault_a = 0;
+}
+else if (fault == &fault_b)
+{
+  test_fault_b = 0;
+}
+#endif
+}
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
   if (huart->Instance == USART1)
@@ -244,7 +288,11 @@ int main(void)
   Encoder_Init(&enc_a, &htim4);
   Encoder_Init(&enc_b, &htim8);
   Power_Init(&pwr);
-  uint32_t last_time = HAL_GetTick();   /* 首帧 dt 从这一刻算，保证是完整 50 ms */
+
+  MotorFault_Init(&fault_a);
+  MotorFault_Init(&fault_b);
+
+  uint32_t last_time = HAL_GetTick();
   HAL_UART_Receive_IT(&huart1, &rx_byte, 1);
   /* USER CODE END 2 */
 
@@ -264,36 +312,153 @@ int main(void)
 	      uint32_t pwm_a_now = __HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_1);
 	      uint32_t pwm_b_now = __HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_3);
 	      Power_ReadAdc(&hadc1, &raw12_now, &rawtemp_now);
-	      Power_Update(&pwr, raw12_now, target_rpm, actual_rpm, (float)pwm_a_now);
-	      if (pwr.state == PWR_FAULT)
+	      /* 1. 更新公共电源状态 */
+	      Power_Update(&pwr, raw12_now);
+
+	      /* 2. 分别检测A、B轴故障 （这里进行改动，加了故障判据，正式版时不需要）*/
+	      float fault_rpm_a = actual_rpm;
+
+	      #if FAULT_TEST_ENABLE
+	      if (test_fault_a)
 	      {
-	        Motor_Stop(&motor_a, 1);          /* 有电堵转：刹车锁死，等 reset */
-	        Motor_Stop(&motor_b, 1);
+	        fault_rpm_a = 0.0f;
 	      }
-	      else if (pwr.state == PWR_CUT)
+	      #endif
+
+	      MotorFault_Update(&fault_a,
+	                        raw12_now,
+	                        target_rpm,
+	                        fault_rpm_a,
+	                        (float)pwm_a_now);
+
+#if FAULT_TEST_ENABLE
+if (fault_a.locked ||
+    pwr.state == PWR_CUT ||
+    !fault_a.timing)
+{
+  test_fault_a = 0;
+}
+#endif
+          float fault_rpm_b = actual_rpm_b;
+
+          #if FAULT_TEST_ENABLE
+          if (test_fault_b)
+          {
+            fault_rpm_b = 0.0f;
+          }
+          #endif
+
+          MotorFault_Update(&fault_b,
+                            raw12_now,
+                            target_rpm_b,
+                            fault_rpm_b,
+                            (float)pwm_b_now);
+
+#if FAULT_TEST_ENABLE
+if (fault_b.locked ||
+    pwr.state == PWR_CUT ||
+    !fault_b.timing)
+{
+  test_fault_b = 0;
+}
+#endif
+
+	      /* 3. 公共电源断电，两轴同时停机 */
+	      if (pwr.state == PWR_CUT)
 	      {
-	        Motor_Stop(&motor_a, 0);          /* 没电：滑行 + 冻结积分 */
+	        Motor_Stop(&motor_a, 0);
 	        Motor_Stop(&motor_b, 0);
+
 	        pid_a.integral = 0.0f;
 	        pid_b.integral = 0.0f;
 	      }
 	      else
 	      {
-	        if (Power_TakeRestart(&pwr))      /* 刚恢复供电：软启动接管 */
+	        /* 4. 恢复供电，仅允许无故障轴软启动 */
+	        if (Power_TakeRestart(&pwr))
 	        {
-	          sg_a.active = 1; sg_a.ok_cnt = 0; sg_a.ms = 0;
-	          sg_b.active = 1; sg_b.ok_cnt = 0; sg_b.ms = 0;
-	          pid_a.integral = 0.0f;
-	          pid_b.integral = 0.0f;
+	          if (!fault_a.locked)
+	          {
+	            sg_a.active = 1;
+	            sg_a.ok_cnt = 0;
+	            sg_a.ms = 0;
+
+	            pid_a.integral = 0.0f;
+	          }
+
+	          if (!fault_b.locked)
+	          {
+	            sg_b.active = 1;
+	            sg_b.ok_cnt = 0;
+	            sg_b.ms = 0;
+
+	            pid_b.integral = 0.0f;
+	          }
 	        }
-	        float out_a = pid_calc(&pid_a, target_rpm,   actual_rpm);
-	        float out_b = pid_calc(&pid_b, target_rpm_b, actual_rpm_b);
-	        float hold_a = stall_guard(&sg_a, &pid_a, target_rpm,   actual_rpm,   (float)pwm_a_now);
-	        float hold_b = stall_guard(&sg_b, &pid_b, target_rpm_b, actual_rpm_b, (float)pwm_b_now);
-	        if (hold_a >= 0.0f) out_a = hold_a;
-	        if (hold_b >= 0.0f) out_b = hold_b;
-	        Motor_SetDuty(&motor_a, (int16_t)out_a);
-	        Motor_SetDuty(&motor_b, (int16_t)out_b);
+
+	        /* 5. A轴独立控制 */
+	        if (fault_a.locked)
+	        {
+	          Motor_Stop(&motor_a, 1);
+
+	          pid_a.integral = 0.0f;
+	          pid_a.last_error = 0.0f;
+
+	          sg_a.active = 0;
+	          sg_a.ok_cnt = 0;
+	          sg_a.ms = 0;
+	        }
+	        else
+	        {
+	          float out_a = pid_calc(&pid_a,
+	                                 target_rpm,
+	                                 actual_rpm);
+
+	          float hold_a = stall_guard(&sg_a,
+	                                     &pid_a,
+	                                     target_rpm,
+	                                     actual_rpm,
+	                                     (float)pwm_a_now);
+
+	          if (hold_a >= 0.0f)
+	          {
+	            out_a = hold_a;
+	          }
+
+	          Motor_SetDuty(&motor_a, (int16_t)out_a);
+	        }
+
+	        /* 6. B轴独立控制 */
+	        if (fault_b.locked)
+	        {
+	          Motor_Stop(&motor_b, 1);
+
+	          pid_b.integral = 0.0f;
+	          pid_b.last_error = 0.0f;
+
+	          sg_b.active = 0;
+	          sg_b.ok_cnt = 0;
+	          sg_b.ms = 0;
+	        }
+	        else
+	        {
+	          float out_b = pid_calc(&pid_b,
+	                                 target_rpm_b,
+	                                 actual_rpm_b);
+
+	          float hold_b = stall_guard(&sg_b,
+	                                     &pid_b,
+	                                     target_rpm_b,
+	                                     actual_rpm_b,
+	                                     (float)pwm_b_now);
+
+	          if (hold_b >= 0.0f)
+	          {
+	            out_b = hold_b;
+	          }
+
+	          Motor_SetDuty(&motor_b, (int16_t)out_b);
+	        }
 	      }
     }
 
@@ -307,22 +472,30 @@ int main(void)
       if (a10 < 0) a10 = 0;
       if (b10 < 0) b10 = 0;
 
-      printf("%d,%d.%d,%d,%d,%d,%d.%d,%d\n",
+      /* 12列遥测：双轴控制数据 + 电源状态 + 独立故障 */
+      printf("%d,%d.%d,%d,%d,%d,%d.%d,%d,%d,%d,%d,%d,%d\n",
              (int)target_rpm,
              (int)(a10 / 10), (int)(a10 % 10),
              (int)__HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_1),
              (int)pid_a.integral,
              (int)target_rpm_b,
              (int)(b10 / 10), (int)(b10 % 10),
-             (int)pwr.state);
+             (int)pwr.state,
+             (int)__HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_3),
+             (int)pid_b.integral,
+             (int)fault_a.locked,
+             (int)fault_b.locked,
+             (int)raw12_now);
     }
     if (cmd_ready)
     {
       cmd_ready = 0;
 
+
       if (strncmp(rx_buf, "speed ", 6) == 0)
       {
-        if (pwr.state == PWR_FAULT) printf("ERR fault, send reset\r\n");
+    	  if (fault_a.locked)
+    	      printf("ERR A fault, send reseta\r\n");
         else
         {
           float v = (float)atof(rx_buf + 6);
@@ -346,11 +519,14 @@ int main(void)
       }
       else if (strcmp(rx_buf, "help") == 0)
       {
-    	  printf("cmds: speed <0-200> | speedb <0-200> | reset | reboot | led on | led off | help\r\n");
+    	  printf("cmds: speed <0-200> | speedb <0-200> | "
+    	         "reseta | resetb | reset | reboot | "
+    	         "led on | led off | help\r\n");
       }
       else if (strncmp(rx_buf, "speedb ", 7) == 0)
     {
-      if (pwr.state == PWR_FAULT) printf("ERR fault, send reset\r\n");
+    	  if (fault_b.locked)
+    	      printf("ERR B fault, send resetb\r\n");
       else
       {
         float v = (float)atof(rx_buf + 7);
@@ -362,22 +538,87 @@ int main(void)
         else printf("ERR speedb 0~200\r\n");
       }
     }
+      /* A轴单独复位 */
+      else if (strcmp(rx_buf, "reseta") == 0)
+      {
+        Axis_Reset(&motor_a,
+                   &fault_a,
+                   &pid_a,
+                   &sg_a,
+                   &target_rpm);
+
+        printf("OK reseta\r\n");
+      }
+
+      /* B轴单独复位 */
+      else if (strcmp(rx_buf, "resetb") == 0)
+      {
+        Axis_Reset(&motor_b,
+                   &fault_b,
+                   &pid_b,
+                   &sg_b,
+                   &target_rpm_b);
+
+        printf("OK resetb\r\n");
+      }
+
+      /* 双轴全局复位 */
       else if (strcmp(rx_buf, "reset") == 0)
-       {
-         Power_Reset(&pwr);
-         target_rpm   = 0.0f;
-         target_rpm_b = 0.0f;
-         pid_a.integral = 0.0f;
-         pid_b.integral = 0.0f;
-         sg_a.active = 0; sg_b.active = 0;
-         printf("OK reset\r\n");
-       }
+      {
+        Axis_Reset(&motor_a,
+                   &fault_a,
+                   &pid_a,
+                   &sg_a,
+                   &target_rpm);
+
+        Axis_Reset(&motor_b,
+                   &fault_b,
+                   &pid_b,
+                   &sg_b,
+                   &target_rpm_b);
+
+        printf("OK reset\r\n");
+      }
       else if (strcmp(rx_buf, "reboot") == 0)
       {
         printf("reboot\r\n");
         HAL_Delay(20);
         NVIC_SystemReset();
       }
+#if FAULT_TEST_ENABLE
+      else if (strcmp(rx_buf, "testa") == 0)
+      {
+        if (!fault_a.locked &&
+            pwr.state == PWR_NORMAL &&
+            target_rpm > 1.0f &&
+            actual_rpm > 1.0f &&
+            Motor_GetDuty(&motor_a) > 600)
+        {
+          test_fault_a = 1;
+          printf("OK test fault A\r\n");
+        }
+        else
+        {
+          printf("ERR test condition\r\n");
+        }
+      }
+      else if (strcmp(rx_buf, "testb") == 0)
+      {
+        if (!fault_b.locked &&
+            pwr.state == PWR_NORMAL &&
+            target_rpm_b > 1.0f &&
+            actual_rpm_b > 1.0f &&
+            Motor_GetDuty(&motor_b) > 600)
+        {
+          test_fault_b = 1;
+          printf("OK test fault B\r\n");
+        }
+        else
+        {
+          printf("ERR test condition\r\n");
+        }
+      }
+#endif
       else printf("ERR: %s\r\n", rx_buf);
 
       rx_len = 0;
@@ -387,12 +628,6 @@ int main(void)
 
     /* USER CODE BEGIN 3 */
 
-    static uint32_t last_adc = 0;
-    if (HAL_GetTick() - last_adc >= 500)
-    {
-      last_adc = HAL_GetTick();
-      printf("PWR raw12v=%d rawtemp=%d st=%s\r\n", raw12_now, rawtemp_now, Power_StateName(&pwr));
-    }
     }
   /* USER CODE END 3 */
 }

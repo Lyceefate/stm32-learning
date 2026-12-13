@@ -7,7 +7,6 @@ void Power_Init(Power_t *p)
   p->raw         = 0;
   p->cut_cnt     = 0;
   p->ok_cnt      = 0;
-  p->fault_ms    = 0;
   p->restart_req = 0;
 }
 
@@ -25,74 +24,54 @@ void Power_ReadAdc(ADC_HandleTypeDef *h, uint16_t *raw12, uint16_t *rawtemp)
   HAL_ADC_Stop(h);
 }
 
-/* 状态机：每 50 ms 调一次
-   NORMAL  --raw<500 连续 2 帧-->  CUT        （停机 + 冻积分）
-   CUT     --raw>2400 连续 3 帧--> NORMAL     （置 restart_req，走软启动）
-   NORMAL  --有电/actual≈0/pwm>600 持续 1s--> FAULT（刹车锁死，等 reset） */
-void Power_Update(Power_t *p, uint16_t raw, float target, float actual, float pwm)
+/* 公共12V电源状态机，每50ms调用一次
+   NORMAL -- 低电压连续2帧 --> CUT
+   CUT    -- 电压恢复连续3帧 --> NORMAL */
+void Power_Update(Power_t *p, uint16_t raw)
 {
   p->raw = raw;
 
   switch (p->state)
   {
-  case PWR_NORMAL:
-    /* 断电判据：带迟滞，低于 20% 额定才认 */
-    if (raw < PWR_RAW_CUT)
-    {
-      if (++p->cut_cnt >= PWR_CUT_FRAMES)
-      {
-        p->state    = PWR_CUT;
-        p->cut_cnt  = 0;
-        p->ok_cnt   = 0;
-        p->fault_ms = 0;
-      }
-    }
-    else
-    {
-      p->cut_cnt = 0;
-    }
+    case PWR_NORMAL:
 
-    /* 故障判据：有电、有目标、但转速≈0 且输出已经很大 */
-    if (raw > PWR_RAW_OK && target > 1.0f && actual < 1.0f && pwm > 600.0f)
-    {
-      if (p->fault_ms == 0) p->fault_ms = HAL_GetTick();
-      else if (HAL_GetTick() - p->fault_ms >= PWR_FAULT_MS)
+      /* 低电压连续达到规定帧数，确认断电 */
+      if (raw < PWR_RAW_CUT)
       {
-        p->state    = PWR_FAULT;
-        p->fault_ms = 0;
+        if (++p->cut_cnt >= PWR_CUT_FRAMES)
+        {
+          p->state   = PWR_CUT;
+          p->cut_cnt = 0;
+          p->ok_cnt  = 0;
+        }
       }
-    }
-    else
-    {
-      p->fault_ms = 0;
-    }
-    break;
-
-  case PWR_CUT:
-    /* 恢复判据：回到 90% 额定并稳定 3 帧 */
-    if (raw > PWR_RAW_OK)
-    {
-      if (++p->ok_cnt >= PWR_OK_FRAMES)
+      else
       {
-        p->state       = PWR_NORMAL;
-        p->ok_cnt      = 0;
-        p->cut_cnt     = 0;
-        p->restart_req = 1;
+        p->cut_cnt = 0;
       }
-    }
-    else
-    {
-      p->ok_cnt = 0;
-    }
-    break;
+      break;
 
-  case PWR_FAULT:
-    /* 锁死：断电/来电都不自动恢复，等 reset 命令 */
-    break;
+    case PWR_CUT:
+
+      /* 电压恢复并稳定达到规定帧数 */
+      if (raw > PWR_RAW_OK)
+      {
+        if (++p->ok_cnt >= PWR_OK_FRAMES)
+        {
+          p->state       = PWR_NORMAL;
+          p->ok_cnt      = 0;
+          p->cut_cnt     = 0;
+          p->restart_req = 1;
+        }
+      }
+      else
+      {
+        p->ok_cnt = 0;
+      }
+      break;
+
   }
 }
-
-/* 取走一次「刚恢复供电」事件，主循环据此启动软启动 */
 uint8_t Power_TakeRestart(Power_t *p)
 {
   uint8_t r = p->restart_req;
@@ -100,22 +79,67 @@ uint8_t Power_TakeRestart(Power_t *p)
   return r;
 }
 
-/* reset 命令：解锁 FAULT，并让下一帧走软启动，避免解锁就冲 */
-void Power_Reset(Power_t *p)
-{
-  p->state       = PWR_NORMAL;
-  p->cut_cnt     = 0;
-  p->ok_cnt      = 0;
-  p->fault_ms    = 0;
-  p->restart_req = 1;
-}
 
 const char *Power_StateName(Power_t *p)
 {
   switch (p->state)
   {
-  case PWR_CUT:   return "CUT";
-  case PWR_FAULT: return "FAULT";
-  default:        return "NORMAL";
+    case PWR_NORMAL: return "NORMAL";
+    case PWR_CUT:    return "CUT";
+    default:         return "UNKNOWN";
   }
+}
+/* 单轴故障检测初始化 */
+void MotorFault_Init(MotorFault_t *f)
+{
+  f->locked   = 0;
+  f->timing   = 0;
+  f->start_ms = 0;
+}
+/* 单轴故障检测，每 50 ms 调用一次 */
+void MotorFault_Update(MotorFault_t *f,
+                       uint16_t raw,
+                       float target,
+                       float actual,
+                       float pwm)
+{
+  /* 已经锁定，等待手动复位 */
+  if (f->locked)
+  {
+    return;
+  }
+
+  /* 有电、有目标、无有效正向转速、输出较大 */
+  if (raw > PWR_RAW_OK &&
+      target > 1.0f &&
+      actual < 1.0f &&
+      pwm > 600.0f)
+  {
+    uint32_t now = HAL_GetTick();
+
+    /* 第一次发现异常，开始计时 */
+    if (!f->timing)
+    {
+      f->timing   = 1;
+      f->start_ms = now;
+    }
+    /* 异常持续达到 1 秒，锁定故障 */
+    else if (now - f->start_ms >= MOTOR_FAULT_MS)
+    {
+      f->locked   = 1;
+      f->timing   = 0;
+      f->start_ms = 0;
+    }
+  }
+  else
+  {
+    /* 异常条件消失，重新计时 */
+    f->timing   = 0;
+    f->start_ms = 0;
+  }
+}
+/* 手动解除单轴故障锁定 */
+void MotorFault_Reset(MotorFault_t *f)
+{
+  MotorFault_Init(f);
 }
