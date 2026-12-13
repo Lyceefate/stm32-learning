@@ -49,7 +49,7 @@ typedef struct {
 /* USER CODE BEGIN PD */
 #define RPM_TO_PWM     12.7f   /* 空载标定：1 RPM 约 12.7 个 pwm（65→840、100→1268） */
 #define RESTART_RATIO  0.7f    /* 软启动把转速带到目标的 70% 再交回 PID */
-#define FAULT_TEST_ENABLE  1
+#define FAULT_TEST_ENABLE  0
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -315,7 +315,7 @@ int main(void)
 	      /* 1. 更新公共电源状态 */
 	      Power_Update(&pwr, raw12_now);
 
-	      /* 2. 分别检测A、B轴故障 （这里进行改动，加了故障判据，正式版时不需要）*/
+	      /* 2. 分别检测A、B轴故障 */
 	      float fault_rpm_a = actual_rpm;
 
 	      #if FAULT_TEST_ENABLE
