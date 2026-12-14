@@ -130,6 +130,14 @@ int __io_putchar(int ch)
 
 float pid_calc(PID_t *p, float target, float actual)
 {
+  /* 零目标停机：清除PI历史状态，禁止残余PWM输出 */
+  if (target == 0.0f)
+  {
+    p->integral = 0.0f;
+    p->last_error = 0.0f;
+    return 0.0f;
+  }
+
   float error = target - actual;
 
   // 先算“如果这次积分”会到多少，但不马上提交
