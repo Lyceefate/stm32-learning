@@ -39,10 +39,9 @@ typedef struct {
   float integral_max;
 } PID_t;
 typedef struct {
-  uint32_t ms;      // 从什么时候开始“不转还硬推”
   uint8_t  active;  // 1 = 恢复软启动中
   uint8_t  ok_cnt;  // 连续几帧到 70% 目标
-} StallGuard_t;
+} SoftStart_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -90,8 +89,8 @@ PID_t pid_b = {
   .out_min = 0.0f, .out_max = 4199.0f,
   .integral_max = 12000.0f,
 };
-StallGuard_t sg_a = {0};
-StallGuard_t sg_b = {0};
+SoftStart_t ss_a = {0};
+SoftStart_t ss_b = {0};
 Motor_t motor_a = { &htim2, TIM_CHANNEL_1, GPIOB, GPIO_PIN_0, GPIO_PIN_1, 4199 };
 Motor_t motor_b = { &htim2, TIM_CHANNEL_3, GPIOB, BIN1_Pin, BIN2_Pin, 4199 };
 Power_t pwr;              /* 公共12V电源状态机 */
@@ -156,52 +155,55 @@ float pid_calc(PID_t *p, float target, float actual)
 
   return out;
 }
-/* 失速保护：读数≈0 但输出已经很大（12V 断了/堵转）持续 1 s →
-   进入恢复软启动：输出先固定成目标稳态占空比（只会一阶爬到目标，不会冲），
-   等 actual 到目标的 70% 且连续 3 帧，就按交接瞬间的输出反算积分，平滑交回 PID。
-   （等 12V 电源检测接进来，这里拆成 断电 / 恢复 / 正常 / 故障 四个判据） */
-float stall_guard(StallGuard_t *sg, PID_t *p, float target, float actual, float pwm_now)
+/* 恢复软启动：固定输出，达到交接条件后预置PI积分 */
+static float SoftStart_Update(SoftStart_t *ss,
+                              PID_t *p,
+                              float target,
+                              float actual)
 {
-  if (sg->active)
-  {
     if (target < 1.0f)                       /* 目标为 0：直接停 */
     {
-      sg->active = 0; sg->ok_cnt = 0; sg->ms = 0;
-      p->integral = 0.0f;
-      return 0.0f;
+        ss->active = 0;
+        ss->ok_cnt = 0;
+        p->integral = 0.0f;
+        p->last_error = 0.0f;
+        return 0.0f;
     }
 
-    if (actual >= RESTART_RATIO * target) sg->ok_cnt++;
-    else                                  sg->ok_cnt = 0;
+    if (actual >= RESTART_RATIO * target) ss->ok_cnt++;
+    else                                  ss->ok_cnt = 0;
 
-    if (sg->ok_cnt >= 3)                     /* 到 70% 目标，连续 3 帧 → 反算积分接管 */
+    if (ss->ok_cnt >= 3)                     /* 到 70% 目标，连续 3 帧 → 反算积分接管 */
     {
       float err  = target - actual;
       float want = RPM_TO_PWM * target;      /* 这一刻希望保持的输出 */
       float I    = (want - p->kp * err) / p->ki;
-      if (I < 0.0f) I = 0.0f;
-      if (I > p->integral_max) I = p->integral_max;
+      if (I < 0.0f)
+      {
+        I = 0.0f;
+      }
+
+      if (I > p->integral_max)
+      {
+        I = p->integral_max;
+      }
       p->integral  = I;
       p->last_error = err;
-      sg->active = 0; sg->ok_cnt = 0; sg->ms = 0;
+      ss->active = 0;
+      ss->ok_cnt = 0;
       return want;                           /* 这一帧仍用软启动输出，下一帧才交给 PID */
     }
 
     p->integral = 0.0f;                      /* 软启动期间积分不进也不涨 */
     return RPM_TO_PWM * target;
-  }
 
-  /* 触发条件搬到 power 模块的故障判据（有电、actual≈0、pwm>600 持续 1s → FAULT）。
-     这里只保留软启动执行，sg->active 由主循环在「恢复供电」时置 1。 */
-  (void)actual;
-  (void)pwm_now;
-  return -1.0f;
+
 }
 /* 单轴复位：停机、清目标、清控制器状态、解除故障 */
 static void Axis_Reset(Motor_t *motor,
                        MotorFault_t *fault,
                        PID_t *pid,
-                       StallGuard_t *sg,
+                       SoftStart_t *ss,
                        float *target)
 {
   /* 立即停止该轴输出 */
@@ -215,9 +217,8 @@ static void Axis_Reset(Motor_t *motor,
   pid->last_error = 0.0f;
 
   /* 清除软启动状态 */
-  sg->active = 0;
-  sg->ok_cnt = 0;
-  sg->ms = 0;
+  ss->active = 0;
+  ss->ok_cnt = 0;
 
   /* 解除故障锁定 */
   MotorFault_Reset(fault);
@@ -387,18 +388,16 @@ if (fault_b.locked ||
 	        {
 	          if (!fault_a.locked)
 	          {
-	            sg_a.active = 1;
-	            sg_a.ok_cnt = 0;
-	            sg_a.ms = 0;
+	            ss_a.active = 1;
+	            ss_a.ok_cnt = 0;
 
 	            pid_a.integral = 0.0f;
 	          }
 
 	          if (!fault_b.locked)
 	          {
-	            sg_b.active = 1;
-	            sg_b.ok_cnt = 0;
-	            sg_b.ms = 0;
+	            ss_b.active = 1;
+	            ss_b.ok_cnt = 0;
 
 	            pid_b.integral = 0.0f;
 	          }
@@ -412,28 +411,28 @@ if (fault_b.locked ||
 	          pid_a.integral = 0.0f;
 	          pid_a.last_error = 0.0f;
 
-	          sg_a.active = 0;
-	          sg_a.ok_cnt = 0;
-	          sg_a.ms = 0;
+	          ss_a.active = 0;
+	          ss_a.ok_cnt = 0;
 	        }
 	        else
 	        {
-	          float out_a = pid_calc(&pid_a,
-	                                 target_rpm,
-	                                 actual_rpm);
+	            float out_a;
 
-	          float hold_a = stall_guard(&sg_a,
-	                                     &pid_a,
-	                                     target_rpm,
-	                                     actual_rpm,
-	                                     (float)pwm_a_now);
+	            if (ss_a.active)
+	            {
+	              out_a = SoftStart_Update(&ss_a,
+	                                       &pid_a,
+	                                       target_rpm,
+	                                       actual_rpm);
+	            }
+	            else
+	            {
+	              out_a = pid_calc(&pid_a,
+	                               target_rpm,
+	                               actual_rpm);
+	            }
 
-	          if (hold_a >= 0.0f)
-	          {
-	            out_a = hold_a;
-	          }
-
-	          Motor_SetDuty(&motor_a, (int16_t)out_a);
+	            Motor_SetDuty(&motor_a, (int16_t)out_a);
 	        }
 
 	        /* 6. B轴独立控制 */
@@ -444,28 +443,28 @@ if (fault_b.locked ||
 	          pid_b.integral = 0.0f;
 	          pid_b.last_error = 0.0f;
 
-	          sg_b.active = 0;
-	          sg_b.ok_cnt = 0;
-	          sg_b.ms = 0;
+	          ss_b.active = 0;
+	          ss_b.ok_cnt = 0;
 	        }
 	        else
 	        {
-	          float out_b = pid_calc(&pid_b,
-	                                 target_rpm_b,
-	                                 actual_rpm_b);
+	            float out_b;
 
-	          float hold_b = stall_guard(&sg_b,
-	                                     &pid_b,
-	                                     target_rpm_b,
-	                                     actual_rpm_b,
-	                                     (float)pwm_b_now);
+	            if (ss_b.active)
+	            {
+	              out_b = SoftStart_Update(&ss_b,
+	                                       &pid_b,
+	                                       target_rpm_b,
+	                                       actual_rpm_b);
+	            }
+	            else
+	            {
+	              out_b = pid_calc(&pid_b,
+	                               target_rpm_b,
+	                               actual_rpm_b);
+	            }
 
-	          if (hold_b >= 0.0f)
-	          {
-	            out_b = hold_b;
-	          }
-
-	          Motor_SetDuty(&motor_b, (int16_t)out_b);
+	            Motor_SetDuty(&motor_b, (int16_t)out_b);
 	        }
 	      }
     }
@@ -552,7 +551,7 @@ if (fault_b.locked ||
         Axis_Reset(&motor_a,
                    &fault_a,
                    &pid_a,
-                   &sg_a,
+                   &ss_a,
                    &target_rpm);
 
         printf("OK reseta\r\n");
@@ -564,7 +563,7 @@ if (fault_b.locked ||
         Axis_Reset(&motor_b,
                    &fault_b,
                    &pid_b,
-                   &sg_b,
+                   &ss_b,
                    &target_rpm_b);
 
         printf("OK resetb\r\n");
@@ -576,13 +575,13 @@ if (fault_b.locked ||
         Axis_Reset(&motor_a,
                    &fault_a,
                    &pid_a,
-                   &sg_a,
+                   &ss_a,
                    &target_rpm);
 
         Axis_Reset(&motor_b,
                    &fault_b,
                    &pid_b,
-                   &sg_b,
+                   &ss_b,
                    &target_rpm_b);
 
         printf("OK reset\r\n");
