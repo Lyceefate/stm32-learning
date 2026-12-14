@@ -27,17 +27,11 @@
 #include "encoder.h"
 #include "motor.h"
 #include "power.h"
+#include "pid.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
 /* USER CODE BEGIN PTD */
-typedef struct {
-  float kp, ki, kd;
-  float integral;     // 误差累计
-  float last_error;   // 上次误差，给 D 用
-  float out_min, out_max;
-  float integral_max;
-} PID_t;
 typedef struct {
   uint8_t  active;  // 1 = 恢复软启动中
   uint8_t  ok_cnt;  // 连续几帧到 70% 目标
@@ -76,19 +70,21 @@ char    rx_buf[32];          // 收到的一行命令
 uint8_t rx_len = 0;          // 当前攒了几个字节
 uint8_t rx_byte = 0;         // 中断里收的单字节
 volatile uint8_t cmd_ready = 0;  // 收到一行了
-PID_t pid_a = {
-  .kp = 20.0f, .ki = 0.45f, .kd = 0.0f,
-  .integral = 0.0f, .last_error = 0.0f,
-  .out_min = 0.0f, .out_max = 4199.0f,
-  .integral_max = 12000.0f,
+/* 双轴共用PID配置 */
+static const PID_Config_t pid_config = {
+  .kp = 20.0f,
+  .ki = 0.45f,
+  .kd = 0.0f,
+
+  .out_min = 0.0f,
+  .out_max = 4199.0f,
+
+  .integral_max = 12000.0f
 };
 
-PID_t pid_b = {
-  .kp = 20.0f, .ki = 0.45f, .kd = 0.0f,
-  .integral = 0.0f, .last_error = 0.0f,
-  .out_min = 0.0f, .out_max = 4199.0f,
-  .integral_max = 12000.0f,
-};
+/* 两轴独立控制器实例 */
+PID_t pid_a;
+PID_t pid_b;
 SoftStart_t ss_a = {0};
 SoftStart_t ss_b = {0};
 Motor_t motor_a = { &htim2, TIM_CHANNEL_1, GPIOB, GPIO_PIN_0, GPIO_PIN_1, 4199 };
@@ -127,34 +123,7 @@ int __io_putchar(int ch)
 }
 
 
-float pid_calc(PID_t *p, float target, float actual)
-{
-  /* 零目标停机：清除PI历史状态，禁止残余PWM输出 */
-  if (target == 0.0f)
-  {
-    p->integral = 0.0f;
-    p->last_error = 0.0f;
-    return 0.0f;
-  }
 
-  float error = target - actual;
-
-  // 先算“如果这次积分”会到多少，但不马上提交
-  float integral_next = p->integral + error;
-  if (integral_next >  p->integral_max) integral_next =  p->integral_max;
-  if (integral_next < -p->integral_max) integral_next = -p->integral_max;
-
-  float out = p->kp * error
-            + p->ki * integral_next
-            + p->kd * (error - p->last_error);
-  p->last_error = error;
-
-  if (out > p->out_max) { out = p->out_max; }                 // 饱和：这次积分不提交
-  else if (out < p->out_min) { out = p->out_min; }            // 饱和：这次积分不提交
-  else { p->integral = integral_next; }                       // 没饱和才把积分存进去
-
-  return out;
-}
 /* 恢复软启动：固定输出，达到交接条件后预置PI积分 */
 static float SoftStart_Update(SoftStart_t *ss,
                               PID_t *p,
@@ -165,36 +134,28 @@ static float SoftStart_Update(SoftStart_t *ss,
     {
         ss->active = 0;
         ss->ok_cnt = 0;
-        p->integral = 0.0f;
-        p->last_error = 0.0f;
+        PID_Reset(p);
         return 0.0f;
     }
 
     if (actual >= RESTART_RATIO * target) ss->ok_cnt++;
     else                                  ss->ok_cnt = 0;
 
-    if (ss->ok_cnt >= 3)                     /* 到 70% 目标，连续 3 帧 → 反算积分接管 */
+    if (ss->ok_cnt >= 3)
     {
-      float err  = target - actual;
-      float want = RPM_TO_PWM * target;      /* 这一刻希望保持的输出 */
-      float I    = (want - p->kp * err) / p->ki;
-      if (I < 0.0f)
-      {
-        I = 0.0f;
-      }
+      float want = RPM_TO_PWM * target;
 
-      if (I > p->integral_max)
-      {
-        I = p->integral_max;
-      }
-      p->integral  = I;
-      p->last_error = err;
+      /* 预置PID内部状态，准备下一帧接管 */
+      PID_Preload(p, target, actual, want);
+
       ss->active = 0;
       ss->ok_cnt = 0;
-      return want;                           /* 这一帧仍用软启动输出，下一帧才交给 PID */
+
+      /* 交接帧继续保持软启动输出 */
+      return want;
     }
 
-    p->integral = 0.0f;                      /* 软启动期间积分不进也不涨 */
+    PID_ClearIntegral(p);                     /* 软启动期间积分不进也不涨 */
     return RPM_TO_PWM * target;
 
 
@@ -213,8 +174,7 @@ static void Axis_Reset(Motor_t *motor,
   *target = 0.0f;
 
   /* 清除PI历史状态 */
-  pid->integral = 0.0f;
-  pid->last_error = 0.0f;
+  PID_Reset(pid);
 
   /* 清除软启动状态 */
   ss->active = 0;
@@ -301,6 +261,9 @@ int main(void)
   MotorFault_Init(&fault_a);
   MotorFault_Init(&fault_b);
 
+  PID_Init(&pid_a, &pid_config);
+  PID_Init(&pid_b, &pid_config);
+
   uint32_t last_time = HAL_GetTick();
   HAL_UART_Receive_IT(&huart1, &rx_byte, 1);
   /* USER CODE END 2 */
@@ -378,8 +341,8 @@ if (fault_b.locked ||
 	        Motor_Stop(&motor_a, 0);
 	        Motor_Stop(&motor_b, 0);
 
-	        pid_a.integral = 0.0f;
-	        pid_b.integral = 0.0f;
+	        PID_ClearIntegral(&pid_a);
+	        PID_ClearIntegral(&pid_b);
 	      }
 	      else
 	      {
@@ -391,7 +354,7 @@ if (fault_b.locked ||
 	            ss_a.active = 1;
 	            ss_a.ok_cnt = 0;
 
-	            pid_a.integral = 0.0f;
+	            PID_ClearIntegral(&pid_a);
 	          }
 
 	          if (!fault_b.locked)
@@ -399,7 +362,7 @@ if (fault_b.locked ||
 	            ss_b.active = 1;
 	            ss_b.ok_cnt = 0;
 
-	            pid_b.integral = 0.0f;
+	            PID_ClearIntegral(&pid_b);
 	          }
 	        }
 
@@ -408,8 +371,7 @@ if (fault_b.locked ||
 	        {
 	          Motor_Stop(&motor_a, 1);
 
-	          pid_a.integral = 0.0f;
-	          pid_a.last_error = 0.0f;
+	          PID_Reset(&pid_a);
 
 	          ss_a.active = 0;
 	          ss_a.ok_cnt = 0;
@@ -427,7 +389,7 @@ if (fault_b.locked ||
 	            }
 	            else
 	            {
-	              out_a = pid_calc(&pid_a,
+	              out_a = PID_Calc(&pid_a,
 	                               target_rpm,
 	                               actual_rpm);
 	            }
@@ -440,8 +402,7 @@ if (fault_b.locked ||
 	        {
 	          Motor_Stop(&motor_b, 1);
 
-	          pid_b.integral = 0.0f;
-	          pid_b.last_error = 0.0f;
+	          PID_Reset(&pid_b);
 
 	          ss_b.active = 0;
 	          ss_b.ok_cnt = 0;
@@ -459,7 +420,7 @@ if (fault_b.locked ||
 	            }
 	            else
 	            {
-	              out_b = pid_calc(&pid_b,
+	              out_b = PID_Calc(&pid_b,
 	                               target_rpm_b,
 	                               actual_rpm_b);
 	            }
@@ -484,12 +445,12 @@ if (fault_b.locked ||
              (int)target_rpm,
              (int)(a10 / 10), (int)(a10 % 10),
              (int)__HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_1),
-             (int)pid_a.integral,
+			 (int)PID_GetIntegral(&pid_a),
              (int)target_rpm_b,
              (int)(b10 / 10), (int)(b10 % 10),
              (int)pwr.state,
              (int)__HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_3),
-             (int)pid_b.integral,
+			 (int)PID_GetIntegral(&pid_b),
              (int)fault_a.locked,
              (int)fault_b.locked,
              (int)raw12_now);
