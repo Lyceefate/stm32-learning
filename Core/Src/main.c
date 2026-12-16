@@ -22,12 +22,11 @@
 /* Private includes ----------------------------------------------------------*/
 /* USER CODE BEGIN Includes */
 #include <stdio.h>
-#include <string.h>
-#include <stdlib.h>
 #include "encoder.h"
 #include "motor.h"
 #include "power.h"
 #include "pid.h"
+#include "cmd.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -457,140 +456,143 @@ if (fault_b.locked ||
     }
     if (cmd_ready)
     {
-      cmd_ready = 0;
+        cmd_ready = 0;
 
+        CMD_Result_t cmd = CMD_Parse(rx_buf);
 
-      if (strncmp(rx_buf, "speed ", 6) == 0)
-      {
-    	  if (fault_a.locked)
-    	      printf("ERR A fault, send reseta\r\n");
-        else
+        switch (cmd.type)
         {
-          float v = (float)atof(rx_buf + 6);
-          if (v >= 0.0f && v <= 200.0f)
-          {
-            target_rpm = v;
-            printf("OK speed=%d\r\n", (int)v);
-          }
-          else printf("ERR speed 0~200\r\n");
-        }
-      }
-      else if (strcmp(rx_buf, "led on") == 0)
-      {
-        HAL_GPIO_WritePin(LED0_GPIO_Port, LED0_Pin, GPIO_PIN_RESET);
-        printf("LED ON\r\n");
-      }
-      else if (strcmp(rx_buf, "led off") == 0)
-      {
-        HAL_GPIO_WritePin(LED0_GPIO_Port, LED0_Pin, GPIO_PIN_SET);
-        printf("LED OFF\r\n");
-      }
-      else if (strcmp(rx_buf, "help") == 0)
-      {
-    	  printf("cmds: speed <0-200> | speedb <0-200> | "
-    	         "reseta | resetb | reset | reboot | "
-    	         "led on | led off | help\r\n");
-      }
-      else if (strncmp(rx_buf, "speedb ", 7) == 0)
-    {
-    	  if (fault_b.locked)
-    	      printf("ERR B fault, send resetb\r\n");
-      else
-      {
-        float v = (float)atof(rx_buf + 7);
-        if (v >= 0.0f && v <= 200.0f)
-        {
-          target_rpm_b = v;
-          printf("OK speedb=%d\r\n", (int)v);
-        }
-        else printf("ERR speedb 0~200\r\n");
-      }
-    }
-      /* A轴单独复位 */
-      else if (strcmp(rx_buf, "reseta") == 0)
-      {
-        Axis_Reset(&motor_a,
-                   &fault_a,
-                   &pid_a,
-                   &ss_a,
-                   &target_rpm);
+        /* A轴调速 */
+        case CMD_SPEED_A:
+            if (fault_a.locked)
+            {
+                printf("ERR A fault, send reseta\r\n");
+            }
+            else if (cmd.status == CMD_INVALID_PARAM)
+            {
+                printf("ERR speed 0~200\r\n");
+            }
+            else
+            {
+                target_rpm = cmd.value;
+                printf("OK speed=%d\r\n", (int)cmd.value);
+            }
+            break;
+        /* B轴调速 */
+        case CMD_SPEED_B:
+            if (fault_b.locked)
+            {
+                printf("ERR B fault, send resetb\r\n");
+            }
+            else if (cmd.status == CMD_INVALID_PARAM)
+            {
+                printf("ERR speedb 0~200\r\n");
+            }
+            else
+            {
+                target_rpm_b = cmd.value;
+                printf("OK speedb=%d\r\n", (int)cmd.value);
+            }
+            break;
+        /* 点亮LED */
+        case CMD_LED_ON:
+            HAL_GPIO_WritePin(LED0_GPIO_Port, LED0_Pin, GPIO_PIN_RESET);
+            printf("LED ON\r\n");
+            break;
+        /* 熄灭LED */
+        case CMD_LED_OFF:
+            HAL_GPIO_WritePin(LED0_GPIO_Port, LED0_Pin, GPIO_PIN_SET);
+            printf("LED OFF\r\n");
+            break;
+        /* 帮助信息 */
+        case CMD_HELP:
+            printf("cmds: speed <0-200> | speedb <0-200> | "
+                    "reseta | resetb | reset | reboot | "
+                    "led on | led off | help\r\n");
+            break;
+        /* A轴复位 */
+        case CMD_RESET_A:
+            Axis_Reset(&motor_a,
+                       &fault_a,
+                       &pid_a,
+                       &ss_a,
+                       &target_rpm);
 
-        printf("OK reseta\r\n");
-      }
+            printf("OK reseta\r\n");
+            break;
+        /* B轴复位 */
+        case CMD_RESET_B:
+            Axis_Reset(&motor_b,
+                       &fault_b,
+                       &pid_b,
+                       &ss_b,
+                       &target_rpm_b);
 
-      /* B轴单独复位 */
-      else if (strcmp(rx_buf, "resetb") == 0)
-      {
-        Axis_Reset(&motor_b,
-                   &fault_b,
-                   &pid_b,
-                   &ss_b,
-                   &target_rpm_b);
+            printf("OK resetb\r\n");
+            break;
+        /* 全局复位 */
+        case CMD_RESET:
+            Axis_Reset(&motor_a,
+                       &fault_a,
+                       &pid_a,
+                       &ss_a,
+                       &target_rpm);
 
-        printf("OK resetb\r\n");
-      }
+            Axis_Reset(&motor_b,
+                       &fault_b,
+                       &pid_b,
+                       &ss_b,
+                       &target_rpm_b);
 
-      /* 双轴全局复位 */
-      else if (strcmp(rx_buf, "reset") == 0)
-      {
-        Axis_Reset(&motor_a,
-                   &fault_a,
-                   &pid_a,
-                   &ss_a,
-                   &target_rpm);
-
-        Axis_Reset(&motor_b,
-                   &fault_b,
-                   &pid_b,
-                   &ss_b,
-                   &target_rpm_b);
-
-        printf("OK reset\r\n");
-      }
-      else if (strcmp(rx_buf, "reboot") == 0)
-      {
-        printf("reboot\r\n");
-        HAL_Delay(20);
-        NVIC_SystemReset();
-      }
+            printf("OK reset\r\n");
+            break;
+        /* MCU重启 */
+        case CMD_REBOOT:
+            printf("reboot\r\n");
+            HAL_Delay(20);
+            NVIC_SystemReset();
+            break;
 #if FAULT_TEST_ENABLE
-      else if (strcmp(rx_buf, "testa") == 0)
-      {
-        if (!fault_a.locked &&
-            pwr.state == PWR_NORMAL &&
-            target_rpm > 1.0f &&
-            actual_rpm > 1.0f &&
-            Motor_GetDuty(&motor_a) > 600)
-        {
-          test_fault_a = 1;
-          printf("OK test fault A\r\n");
-        }
-        else
-        {
-          printf("ERR test condition\r\n");
-        }
-      }
-      else if (strcmp(rx_buf, "testb") == 0)
-      {
-        if (!fault_b.locked &&
-            pwr.state == PWR_NORMAL &&
-            target_rpm_b > 1.0f &&
-            actual_rpm_b > 1.0f &&
-            Motor_GetDuty(&motor_b) > 600)
-        {
-          test_fault_b = 1;
-          printf("OK test fault B\r\n");
-        }
-        else
-        {
-          printf("ERR test condition\r\n");
-        }
-      }
+        /* A轴故障注入 */
+        case CMD_TEST_A:
+            if (!fault_a.locked &&
+                pwr.state == PWR_NORMAL &&
+                target_rpm > 1.0f &&
+                actual_rpm > 1.0f &&
+                Motor_GetDuty(&motor_a) > 600)
+            {
+                test_fault_a = 1;
+                printf("OK test fault A\r\n");
+            }
+            else
+            {
+                printf("ERR test condition\r\n");
+            }
+            break;
+        /* B轴故障注入 */
+        case CMD_TEST_B:
+            if (!fault_b.locked &&
+                pwr.state == PWR_NORMAL &&
+                target_rpm_b > 1.0f &&
+                actual_rpm_b > 1.0f &&
+                Motor_GetDuty(&motor_b) > 600)
+            {
+                test_fault_b = 1;
+                printf("OK test fault B\r\n");
+            }
+            else
+            {
+                printf("ERR test condition\r\n");
+            }
+            break;
 #endif
-      else printf("ERR: %s\r\n", rx_buf);
 
-      rx_len = 0;
+        default:
+            printf("ERR: %s\r\n", rx_buf);
+            break;
+        }
 
+        rx_len = 0;
     }
     /* USER CODE END WHILE */
 

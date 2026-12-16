@@ -1,0 +1,43 @@
+#ifndef INC_CMD_H_
+#define INC_CMD_H_
+
+/*命令枚举*/
+typedef enum
+{
+    CMD_UNKNOWN = 0,
+    CMD_SPEED_A,
+    CMD_SPEED_B,
+    CMD_RESET_A,
+    CMD_RESET_B,
+    CMD_RESET,
+    CMD_REBOOT,
+    CMD_LED_ON,
+    CMD_LED_OFF,
+    CMD_HELP,
+    CMD_TEST_A,
+    CMD_TEST_B,
+
+} CMD_Type_t;
+
+/* 命令解析状态 */
+typedef enum
+{
+    CMD_OK = 0,
+    CMD_INVALID_PARAM,
+
+} CMD_Status_t;
+
+/* 命令解析结果 */
+typedef struct
+{
+    CMD_Type_t type;       /* 命令类型 */
+    float value;           /* 命令参数 */
+    CMD_Status_t status;   /* 解析状态 */
+
+} CMD_Result_t;
+
+/*声明解析函数*/
+CMD_Result_t CMD_Parse(const char *line);
+
+
+#endif /* INC_CMD_H_ */
