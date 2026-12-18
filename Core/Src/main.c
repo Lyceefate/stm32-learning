@@ -192,6 +192,51 @@ else if (fault == &fault_b)
 }
 #endif
 }
+/* 处理单轴调速命令 */
+static void HandleSpeedCommand(const CMD_Result_t *cmd,
+                               float *target,
+                               uint8_t locked,
+                               const char *name,
+                               const char *reset_cmd,
+                               char axis)
+{
+    /* 1. 判断当前轴是否故障锁定 */
+    if (locked)
+    {
+        printf("ERR %c fault, send %s\r\n", axis, reset_cmd);
+        return;
+    }
+
+    /* 2. 根据命令解析状态执行对应操作 */
+    switch (cmd->status)
+    {
+        case CMD_OK:
+        {
+            /* 保存实际目标转速 */
+            *target = cmd->value;
+
+            /* 将目标转速扩大10倍并四舍五入 */
+            int speed10 = (int)(cmd->value * 10.0f + 0.5f);
+
+            /* 保留一位小数回复串口 */
+            printf("OK %s=%d.%d\r\n", name, speed10 / 10, speed10 % 10);
+
+            break;
+        }
+
+        case CMD_INVALID_FORMAT:
+            printf("ERR %s invalid format\r\n", name);
+            break;
+
+        case CMD_OUT_OF_RANGE:
+            printf("ERR %s 0 or 1~200\r\n", name);
+            break;
+
+        default:
+            printf("ERR %s unknown status\r\n", name);
+            break;
+    }
+}
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
   if (huart->Instance == USART1)
@@ -438,21 +483,27 @@ if (fault_b.locked ||
       int32_t b10 = (int32_t)(actual_rpm_b * 10.0f + 0.5f);
       if (a10 < 0) a10 = 0;
       if (b10 < 0) b10 = 0;
+      int32_t target_a10 = (int32_t)(target_rpm * 10.0f + 0.5f);
+      int32_t target_b10 = (int32_t)(target_rpm_b * 10.0f + 0.5f);
 
       /* 12列遥测：双轴控制数据 + 电源状态 + 独立故障 */
-      printf("%d,%d.%d,%d,%d,%d,%d.%d,%d,%d,%d,%d,%d,%d\n",
-             (int)target_rpm,
-             (int)(a10 / 10), (int)(a10 % 10),
-             (int)__HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_1),
-			 (int)PID_GetIntegral(&pid_a),
-             (int)target_rpm_b,
-             (int)(b10 / 10), (int)(b10 % 10),
-             (int)pwr.state,
-             (int)__HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_3),
-			 (int)PID_GetIntegral(&pid_b),
-             (int)fault_a.locked,
-             (int)fault_b.locked,
-             (int)raw12_now);
+      printf("%d.%d,%d.%d,%d,%d,%d.%d,%d.%d,%d,%d,%d,%d,%d,%d\n",
+              (int)(target_a10 / 10),
+              (int)(target_a10 % 10),
+              (int)(a10 / 10),
+              (int)(a10 % 10),
+              (int)__HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_1),
+              (int)PID_GetIntegral(&pid_a),
+              (int)(target_b10 / 10),
+              (int)(target_b10 % 10),
+              (int)(b10 / 10),
+              (int)(b10 % 10),
+              (int)pwr.state,
+              (int)__HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_3),
+              (int)PID_GetIntegral(&pid_b),
+              (int)fault_a.locked,
+              (int)fault_b.locked,
+              (int)raw12_now);
     }
     if (cmd_ready)
     {
@@ -464,35 +515,21 @@ if (fault_b.locked ||
         {
         /* A轴调速 */
         case CMD_SPEED_A:
-            if (fault_a.locked)
-            {
-                printf("ERR A fault, send reseta\r\n");
-            }
-            else if (cmd.status == CMD_INVALID_PARAM)
-            {
-                printf("ERR speed 0~200\r\n");
-            }
-            else
-            {
-                target_rpm = cmd.value;
-                printf("OK speed=%d\r\n", (int)cmd.value);
-            }
+            HandleSpeedCommand(&cmd,
+                               &target_rpm,
+                               fault_a.locked,
+                               "speed",
+                               "reseta",
+                               'A');
             break;
         /* B轴调速 */
         case CMD_SPEED_B:
-            if (fault_b.locked)
-            {
-                printf("ERR B fault, send resetb\r\n");
-            }
-            else if (cmd.status == CMD_INVALID_PARAM)
-            {
-                printf("ERR speedb 0~200\r\n");
-            }
-            else
-            {
-                target_rpm_b = cmd.value;
-                printf("OK speedb=%d\r\n", (int)cmd.value);
-            }
+            HandleSpeedCommand(&cmd,
+                               &target_rpm_b,
+                               fault_b.locked,
+                               "speedb",
+                               "resetb",
+                               'B');
             break;
         /* 点亮LED */
         case CMD_LED_ON:
@@ -506,7 +543,7 @@ if (fault_b.locked ||
             break;
         /* 帮助信息 */
         case CMD_HELP:
-            printf("cmds: speed <0-200> | speedb <0-200> | "
+            printf("cmds: speed <0 or 1-200> | speedb <0 or 1-200> | "
                     "reseta | resetb | reset | reboot | "
                     "led on | led off | help\r\n");
             break;

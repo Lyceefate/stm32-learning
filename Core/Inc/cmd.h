@@ -22,8 +22,9 @@ typedef enum
 /* 命令解析状态 */
 typedef enum
 {
-    CMD_OK = 0,
-    CMD_INVALID_PARAM,
+    CMD_OK = 0,             /* 参数合法 */
+    CMD_INVALID_FORMAT,     /* 参数格式错误 */
+    CMD_OUT_OF_RANGE,       /* 参数超出允许范围 */
 
 } CMD_Status_t;
 
