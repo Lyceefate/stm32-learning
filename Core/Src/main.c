@@ -411,8 +411,13 @@ static void UART_ProcessRx(void)
         /* 2. 判断是否收到换行符 */
         if (data == '\r' || data == '\n')
         {
+            /* 遇到空行时继续读取 */
+            if (rx_len == 0U)
+            {
+                continue;
+            }
             /* 超长命令 */
-            if (line_overflow)
+            else if (line_overflow)
             {
                 printf("ERR line too long\r\n");
             }
@@ -422,7 +427,7 @@ static void UART_ProcessRx(void)
                 printf("ERR invalid byte\r\n");
             }
             /* 正常命令 */
-            else if (rx_len > 0U)
+            else
             {
                 rx_buf[rx_len] = '\0';
                 CMD_Execute(rx_buf);
@@ -430,6 +435,8 @@ static void UART_ProcessRx(void)
 
             rx_len = 0U;
             line_overflow = 0U;
+
+            break;
         }
         /* 4. 普通字符则追加到命令缓冲区 */
         else if (rx_len < sizeof(rx_buf) - 1U)
