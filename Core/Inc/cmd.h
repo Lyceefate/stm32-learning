@@ -16,6 +16,8 @@ typedef enum
     CMD_HELP,
     CMD_TEST_A,
     CMD_TEST_B,
+    CMD_STAT,
+    CMD_STAT_RESET,
 
 } CMD_Type_t;
 

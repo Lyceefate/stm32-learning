@@ -194,5 +194,15 @@ CMD_Result_t CMD_Parse(const char *line)
         result.type = CMD_SPEED_B;
         result.status = ParseSpeed(line + 7, &result.value);
     }
+    /* 查看控制周期统计结果 */
+    else if (strcmp(line, "stat") == 0)
+    {
+        result.type = CMD_STAT;
+    }
+    /*  清空统计数据 */
+    else if (strcmp(line, "stat reset") == 0)
+    {
+        result.type = CMD_STAT_RESET;
+    }
     return result;
 }

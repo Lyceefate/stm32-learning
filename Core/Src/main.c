@@ -27,6 +27,8 @@
 #include "power.h"
 #include "pid.h"
 #include "cmd.h"
+#include "ring_buffer.h"
+#include <string.h>
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -35,6 +37,18 @@ typedef struct {
   uint8_t  active;  // 1 = 恢复软启动中
   uint8_t  ok_cnt;  // 连续几帧到 70% 目标
 } SoftStart_t;
+/* 控制周期统计 */
+typedef struct
+{
+    uint32_t count;       /* 统计样本数量 */
+    uint32_t min_dt;      /* 最短控制周期，单位ms */
+    uint32_t max_dt;      /* 最长控制周期，单位ms */
+    uint64_t sum_dt;      /* 控制周期累计时间，单位ms */
+    uint32_t over_50;     /* 超过50ms的次数 */
+    uint32_t over_55;     /* 超过55ms的次数 */
+    uint32_t over_60;     /* 超过60ms的次数 */
+
+} ControlStats_t;
 /* USER CODE END PTD */
 
 /* Private define ------------------------------------------------------------*/
@@ -65,10 +79,18 @@ float target_rpm_b = 65.0f;
 float actual_rpm_b = 0.0f;
 Encoder_t enc_a;   /* A 电机 = TIM4 */
 Encoder_t enc_b;   /* B 电机 = TIM8 */
-char    rx_buf[32];          // 收到的一行命令
-uint8_t rx_len = 0;          // 当前攒了几个字节
+static RingBuffer_t rx_ring;    //  串口接收环形缓冲区
+static ControlStats_t control_stats = {0};
+/* 串口接收状态 */
+typedef enum
+{
+    RX_NORMAL = 0,   /* 正常接收 */
+    RX_OVERFLOW,     /* 缓冲区溢出，等待主循环处理 */
+    RX_RECOVER       /* 积压数据处理完毕，等待恢复接收 */
+} RxState_t;
+
+static atomic_uint rx_state = RX_NORMAL;
 uint8_t rx_byte = 0;         // 中断里收的单字节
-volatile uint8_t cmd_ready = 0;  // 收到一行了
 /* 双轴共用PID配置 */
 static const PID_Config_t pid_config = {
   .kp = 20.0f,
@@ -110,7 +132,8 @@ static void MX_TIM4_Init(void);
 static void MX_TIM8_Init(void);
 static void MX_ADC1_Init(void);
 /* USER CODE BEGIN PFP */
-
+static void ControlStats_Reset(ControlStats_t *stats);
+static void ControlStats_Print(const ControlStats_t *stats);
 /* USER CODE END PFP */
 
 /* Private user code ---------------------------------------------------------*/
@@ -237,24 +260,296 @@ static void HandleSpeedCommand(const CMD_Result_t *cmd,
             break;
     }
 }
+/* 解析并执行一条完整的串口命令 */
+static void CMD_Execute(const char *line)
+{
+    CMD_Result_t cmd = CMD_Parse(line);
+
+    switch (cmd.type)
+    {
+    /* A轴调速 */
+    case CMD_SPEED_A:
+        HandleSpeedCommand(&cmd,
+                           &target_rpm,
+                           fault_a.locked,
+                           "speed",
+                           "reseta",
+                           'A');
+        break;
+    /* B轴调速 */
+    case CMD_SPEED_B:
+        HandleSpeedCommand(&cmd,
+                           &target_rpm_b,
+                           fault_b.locked,
+                           "speedb",
+                           "resetb",
+                           'B');
+        break;
+    /* 点亮LED */
+    case CMD_LED_ON:
+        HAL_GPIO_WritePin(LED0_GPIO_Port, LED0_Pin, GPIO_PIN_RESET);
+        printf("LED ON\r\n");
+        break;
+    /* 熄灭LED */
+    case CMD_LED_OFF:
+        HAL_GPIO_WritePin(LED0_GPIO_Port, LED0_Pin, GPIO_PIN_SET);
+        printf("LED OFF\r\n");
+        break;
+    /* 帮助信息 */
+    case CMD_HELP:
+        printf("cmds: speed <0 or 1-200> | speedb <0 or 1-200> | "
+                "reseta | resetb | reset | reboot | "
+                "led on | led off | stat | stat reset | help\r\n" );
+        break;
+    /* A轴复位 */
+    case CMD_RESET_A:
+        Axis_Reset(&motor_a,
+                   &fault_a,
+                   &pid_a,
+                   &ss_a,
+                   &target_rpm);
+
+        printf("OK reseta\r\n");
+        break;
+    /* B轴复位 */
+    case CMD_RESET_B:
+        Axis_Reset(&motor_b,
+                   &fault_b,
+                   &pid_b,
+                   &ss_b,
+                   &target_rpm_b);
+
+        printf("OK resetb\r\n");
+        break;
+    /* 全局复位 */
+    case CMD_RESET:
+        Axis_Reset(&motor_a,
+                   &fault_a,
+                   &pid_a,
+                   &ss_a,
+                   &target_rpm);
+
+        Axis_Reset(&motor_b,
+                   &fault_b,
+                   &pid_b,
+                   &ss_b,
+                   &target_rpm_b);
+
+        printf("OK reset\r\n");
+        break;
+    /* MCU重启 */
+    case CMD_REBOOT:
+        printf("reboot\r\n");
+        HAL_Delay(20);
+        NVIC_SystemReset();
+        break;
+    /*  查看控制周期统计结果 */
+    case CMD_STAT:
+        ControlStats_Print(&control_stats);
+        break;
+    case CMD_STAT_RESET:
+        ControlStats_Reset(&control_stats);
+        printf("OK stat reset\r\n");
+        break;
+#if FAULT_TEST_ENABLE
+    /* A轴故障注入 */
+    case CMD_TEST_A:
+        if (!fault_a.locked &&
+            pwr.state == PWR_NORMAL &&
+            target_rpm > 1.0f &&
+            actual_rpm > 1.0f &&
+            Motor_GetDuty(&motor_a) > 600)
+        {
+            test_fault_a = 1;
+            printf("OK test fault A\r\n");
+        }
+        else
+        {
+            printf("ERR test condition\r\n");
+        }
+        break;
+    /* B轴故障注入 */
+    case CMD_TEST_B:
+        if (!fault_b.locked &&
+            pwr.state == PWR_NORMAL &&
+            target_rpm_b > 1.0f &&
+            actual_rpm_b > 1.0f &&
+            Motor_GetDuty(&motor_b) > 600)
+        {
+            test_fault_b = 1;
+            printf("OK test fault B\r\n");
+        }
+        else
+        {
+            printf("ERR test condition\r\n");
+        }
+        break;
+#endif
+
+    default:
+        printf("ERR: %s\r\n", line);
+        break;
+    }
+}
+/* 从环形缓冲区读取数据并组装串口命令 */
+static void UART_ProcessRx(void)
+{
+    static char rx_buf[32];
+    static uint8_t rx_len = 0U;
+    static uint8_t line_overflow = 0U;  /* 当前命令超长标志 */
+
+    uint8_t data;
+
+    /* 每轮主循环最多处理16个字节 */
+    for (uint32_t i = 0; i < 16U; i++)
+    {
+        /* 1. 尝试读取一个字节，缓冲区为空则退出循环 */
+        if (!RingBuffer_Pop(&rx_ring, &data))
+        {
+            break;
+        }
+        /* 2. 判断是否收到换行符 */
+        if (data == '\r' || data == '\n')
+        {
+            /* 超长命令 */
+            if (line_overflow)
+            {
+                printf("ERR line too long\r\n");
+            }
+            /* 命令中存在非法零字节 */
+            else if (memchr(rx_buf, '\0', rx_len) != NULL)
+            {
+                printf("ERR invalid byte\r\n");
+            }
+            /* 正常命令 */
+            else if (rx_len > 0U)
+            {
+                rx_buf[rx_len] = '\0';
+                CMD_Execute(rx_buf);
+            }
+
+            rx_len = 0U;
+            line_overflow = 0U;
+        }
+        /* 4. 普通字符则追加到命令缓冲区 */
+        else if (rx_len < sizeof(rx_buf) - 1U)
+        {
+            rx_buf[rx_len] = data;
+            rx_len++;
+        }
+        else
+        {
+            line_overflow = 1U;
+        }
+    }
+    unsigned int state = atomic_load(&rx_state);
+    if (state == RX_OVERFLOW && RingBuffer_IsEmpty(&rx_ring))
+    {
+        rx_len = 0U;
+        line_overflow = 0U;
+        atomic_store(&rx_state, RX_RECOVER);
+        printf("ERR rx overflow\r\n");
+    }
+}
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 {
-  if (huart->Instance == USART1)
-  {
-    if (rx_byte == '\r' || rx_byte == '\n')
+    static uint8_t last_is_newline = 0U;
+
+    if (huart->Instance == USART1)
     {
-      if (rx_len > 0)
-      {
-        rx_buf[rx_len] = '\0';   // 字符串收尾
-        cmd_ready = 1;           // 告诉主循环：有一行了
-      }
+        unsigned int state = atomic_load(&rx_state);
+
+        switch (state)
+        {
+        case RX_NORMAL:
+            /* 正常写入，失败时记录字符类型并进入溢出状态 */
+            if (!RingBuffer_Push(&rx_ring, rx_byte))
+            {
+                last_is_newline = (rx_byte == '\r' || rx_byte == '\n');
+                atomic_store(&rx_state, RX_OVERFLOW);
+            }
+            break;
+
+        case RX_OVERFLOW:
+            /* 丢弃当前字符，更新最后一个字符的类型 */
+            last_is_newline = (rx_byte == '\r' || rx_byte == '\n');
+            break;
+
+        case RX_RECOVER:
+            /* 根据上一个字符和当前字符决定是否恢复接收 */
+            if (last_is_newline)
+            {
+                RingBuffer_Push(&rx_ring, rx_byte);
+                atomic_store(&rx_state, RX_NORMAL);
+            }
+            else if (rx_byte == '\r' || rx_byte == '\n')
+            {
+                atomic_store(&rx_state, RX_NORMAL);
+            }
+            break;
+
+        default:
+            break;
+        }
+
+        HAL_UART_Receive_IT(&huart1, &rx_byte, 1);
     }
-    else if (rx_len < 31)
+}
+/* 更新控制周期统计数据 */
+static void ControlStats_Update(ControlStats_t *stats, uint32_t dt_ms)
+{
+    /* 如果是第一个样本，或者当前周期小于历史最小值，更新 min_dt */
+    if (stats->count == 0U || dt_ms < stats->min_dt)
     {
-      rx_buf[rx_len++] = rx_byte;
+        stats->min_dt = dt_ms;
     }
-    HAL_UART_Receive_IT(&huart1, &rx_byte, 1);  // 重新武装，等下个字节
-  }
+    /* 如果当前周期大于历史最大值，更新 max_dt */
+    if (dt_ms > stats->max_dt)
+    {
+        stats->max_dt = dt_ms;
+    }
+    /* 分别判断是否超过50、55、60ms，更新对应计数 */
+    if (dt_ms > 50)
+    {
+        stats->over_50++;
+    }
+    if (dt_ms > 55)
+    {
+        stats->over_55++;
+    }
+    if (dt_ms > 60)
+    {
+        stats->over_60++;
+    }
+    /* 将当前周期累加到 sum_dt */
+    stats->sum_dt += dt_ms;
+    /* 更新计数 */
+    stats->count ++;
+}
+/* 清空控制周期统计数据 */
+static void ControlStats_Reset(ControlStats_t *stats)
+{
+    *stats = (ControlStats_t){0};
+}
+/* 输出控制周期统计结果 */
+static void ControlStats_Print(const ControlStats_t *stats)
+{
+    if (stats->count == 0U)
+    {
+        printf("ERR no samples\r\n");
+        return;
+    }
+    float avg_dt = (float)stats->sum_dt / stats->count;
+    uint32_t avg100 = (uint32_t)(avg_dt * 100.0f + 0.5f);
+    printf("STAT count=%lu min=%lu max=%lu avg=%lu.%02lu over50=%lu over55=%lu over60=%lu\r\n",
+            (unsigned long)stats->count,
+            (unsigned long)stats->min_dt,
+            (unsigned long)stats->max_dt,
+            (unsigned long)(avg100 / 100U),
+            (unsigned long)(avg100 % 100U),
+            (unsigned long)stats->over_50,
+            (unsigned long)stats->over_55,
+            (unsigned long)stats->over_60);
 }
 /* USER CODE END 0 */
 
@@ -309,6 +604,11 @@ int main(void)
   PID_Init(&pid_b, &pid_config);
 
   uint32_t last_time = HAL_GetTick();
+
+  /* 初始化串口接收环形缓冲区 */
+  RingBuffer_Init(&rx_ring);
+
+  /* 启动串口单字节中断接收 */
   HAL_UART_Receive_IT(&huart1, &rx_byte, 1);
   /* USER CODE END 2 */
 
@@ -317,11 +617,17 @@ int main(void)
   while (1)
   {
 
-	    if (HAL_GetTick() - last_time >= 50)
-	    {
-	      last_time = HAL_GetTick();
-	      Encoder_Update(&enc_a, 0.05f);
-	      Encoder_Update(&enc_b, 0.05f);
+      uint32_t now = HAL_GetTick();
+
+      if (now - last_time >= 50U)
+      {
+          uint32_t dt_ms = now - last_time;
+          last_time = now;
+
+          ControlStats_Update(&control_stats, dt_ms);
+
+          Encoder_Update(&enc_a, 0.05f);
+          Encoder_Update(&enc_b, 0.05f);
 	      actual_rpm   = Encoder_GetRpm(&enc_a);
 	      actual_rpm_b = Encoder_GetRpm(&enc_b);
 
@@ -505,132 +811,7 @@ if (fault_b.locked ||
               (int)fault_b.locked,
               (int)raw12_now);
     }
-    if (cmd_ready)
-    {
-        cmd_ready = 0;
-
-        CMD_Result_t cmd = CMD_Parse(rx_buf);
-
-        switch (cmd.type)
-        {
-        /* A轴调速 */
-        case CMD_SPEED_A:
-            HandleSpeedCommand(&cmd,
-                               &target_rpm,
-                               fault_a.locked,
-                               "speed",
-                               "reseta",
-                               'A');
-            break;
-        /* B轴调速 */
-        case CMD_SPEED_B:
-            HandleSpeedCommand(&cmd,
-                               &target_rpm_b,
-                               fault_b.locked,
-                               "speedb",
-                               "resetb",
-                               'B');
-            break;
-        /* 点亮LED */
-        case CMD_LED_ON:
-            HAL_GPIO_WritePin(LED0_GPIO_Port, LED0_Pin, GPIO_PIN_RESET);
-            printf("LED ON\r\n");
-            break;
-        /* 熄灭LED */
-        case CMD_LED_OFF:
-            HAL_GPIO_WritePin(LED0_GPIO_Port, LED0_Pin, GPIO_PIN_SET);
-            printf("LED OFF\r\n");
-            break;
-        /* 帮助信息 */
-        case CMD_HELP:
-            printf("cmds: speed <0 or 1-200> | speedb <0 or 1-200> | "
-                    "reseta | resetb | reset | reboot | "
-                    "led on | led off | help\r\n");
-            break;
-        /* A轴复位 */
-        case CMD_RESET_A:
-            Axis_Reset(&motor_a,
-                       &fault_a,
-                       &pid_a,
-                       &ss_a,
-                       &target_rpm);
-
-            printf("OK reseta\r\n");
-            break;
-        /* B轴复位 */
-        case CMD_RESET_B:
-            Axis_Reset(&motor_b,
-                       &fault_b,
-                       &pid_b,
-                       &ss_b,
-                       &target_rpm_b);
-
-            printf("OK resetb\r\n");
-            break;
-        /* 全局复位 */
-        case CMD_RESET:
-            Axis_Reset(&motor_a,
-                       &fault_a,
-                       &pid_a,
-                       &ss_a,
-                       &target_rpm);
-
-            Axis_Reset(&motor_b,
-                       &fault_b,
-                       &pid_b,
-                       &ss_b,
-                       &target_rpm_b);
-
-            printf("OK reset\r\n");
-            break;
-        /* MCU重启 */
-        case CMD_REBOOT:
-            printf("reboot\r\n");
-            HAL_Delay(20);
-            NVIC_SystemReset();
-            break;
-#if FAULT_TEST_ENABLE
-        /* A轴故障注入 */
-        case CMD_TEST_A:
-            if (!fault_a.locked &&
-                pwr.state == PWR_NORMAL &&
-                target_rpm > 1.0f &&
-                actual_rpm > 1.0f &&
-                Motor_GetDuty(&motor_a) > 600)
-            {
-                test_fault_a = 1;
-                printf("OK test fault A\r\n");
-            }
-            else
-            {
-                printf("ERR test condition\r\n");
-            }
-            break;
-        /* B轴故障注入 */
-        case CMD_TEST_B:
-            if (!fault_b.locked &&
-                pwr.state == PWR_NORMAL &&
-                target_rpm_b > 1.0f &&
-                actual_rpm_b > 1.0f &&
-                Motor_GetDuty(&motor_b) > 600)
-            {
-                test_fault_b = 1;
-                printf("OK test fault B\r\n");
-            }
-            else
-            {
-                printf("ERR test condition\r\n");
-            }
-            break;
-#endif
-
-        default:
-            printf("ERR: %s\r\n", rx_buf);
-            break;
-        }
-
-        rx_len = 0;
-    }
+    UART_ProcessRx();
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
