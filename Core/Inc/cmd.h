@@ -18,6 +18,8 @@ typedef enum
     CMD_TEST_B,
     CMD_STAT,
     CMD_STAT_RESET,
+    CMD_TXSTAT,
+    CMD_TXSTAT_RESET,
 
 } CMD_Type_t;
 

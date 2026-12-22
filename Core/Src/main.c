@@ -29,6 +29,7 @@
 #include "cmd.h"
 #include "ring_buffer.h"
 #include <string.h>
+#include "uart_tx.h"
 /* USER CODE END Includes */
 
 /* Private typedef -----------------------------------------------------------*/
@@ -56,6 +57,7 @@ typedef struct
 #define RPM_TO_PWM     12.7f   /* 空载标定：1 RPM 约 12.7 个 pwm（65→840、100→1268） */
 #define RESTART_RATIO  0.7f    /* 软启动把转速带到目标的 70% 再交回 PID */
 #define FAULT_TEST_ENABLE  0
+#define REBOOT_TIMEOUT_MS 500U /* 异步重启最大等待时间 */
 /* USER CODE END PD */
 
 /* Private macro -------------------------------------------------------------*/
@@ -71,6 +73,7 @@ TIM_HandleTypeDef htim4;
 TIM_HandleTypeDef htim8;
 
 UART_HandleTypeDef huart1;
+DMA_HandleTypeDef hdma_usart1_tx;
 
 /* USER CODE BEGIN PV */
 float target_rpm = 65.0f;   // 目标转速
@@ -121,11 +124,21 @@ static uint8_t test_fault_b = 0;
 
 uint16_t raw12_now = 0;
 uint16_t rawtemp_now = 0;
+
+/* 异步重启等待标志 */
+static uint8_t reboot_pending = 0U;
+
+/* 异步重启等待起始时间 */
+static uint32_t reboot_start_ms = 0U;
+
+/* 因发送队列空间不足而主动丢弃的遥测帧数 */
+static uint32_t telemetry_drop_count = 0U;
 /* USER CODE END PV */
 
 /* Private function prototypes -----------------------------------------------*/
 void SystemClock_Config(void);
 static void MX_GPIO_Init(void);
+static void MX_DMA_Init(void);
 static void MX_USART1_UART_Init(void);
 static void MX_TIM2_Init(void);
 static void MX_TIM4_Init(void);
@@ -226,7 +239,7 @@ static void HandleSpeedCommand(const CMD_Result_t *cmd,
     /* 1. 判断当前轴是否故障锁定 */
     if (locked)
     {
-        printf("ERR %c fault, send %s\r\n", axis, reset_cmd);
+        UART_TX_Printf("ERR %c fault, send %s\r\n", axis, reset_cmd);
         return;
     }
 
@@ -242,21 +255,21 @@ static void HandleSpeedCommand(const CMD_Result_t *cmd,
             int speed10 = (int)(cmd->value * 10.0f + 0.5f);
 
             /* 保留一位小数回复串口 */
-            printf("OK %s=%d.%d\r\n", name, speed10 / 10, speed10 % 10);
+            UART_TX_Printf("OK %s=%d.%d\r\n", name, speed10 / 10, speed10 % 10);
 
             break;
         }
 
         case CMD_INVALID_FORMAT:
-            printf("ERR %s invalid format\r\n", name);
+            UART_TX_Printf("ERR %s invalid format\r\n", name);
             break;
 
         case CMD_OUT_OF_RANGE:
-            printf("ERR %s 0 or 1~200\r\n", name);
+            UART_TX_Printf("ERR %s 0 or 1~200\r\n", name);
             break;
 
         default:
-            printf("ERR %s unknown status\r\n", name);
+            UART_TX_Printf("ERR %s unknown status\r\n", name);
             break;
     }
 }
@@ -288,16 +301,16 @@ static void CMD_Execute(const char *line)
     /* 点亮LED */
     case CMD_LED_ON:
         HAL_GPIO_WritePin(LED0_GPIO_Port, LED0_Pin, GPIO_PIN_RESET);
-        printf("LED ON\r\n");
+        UART_TX_Printf("LED ON\r\n");
         break;
     /* 熄灭LED */
     case CMD_LED_OFF:
         HAL_GPIO_WritePin(LED0_GPIO_Port, LED0_Pin, GPIO_PIN_SET);
-        printf("LED OFF\r\n");
+        UART_TX_Printf("LED OFF\r\n");
         break;
     /* 帮助信息 */
     case CMD_HELP:
-        printf("cmds: speed <0 or 1-200> | speedb <0 or 1-200> | "
+        UART_TX_Printf("cmds: speed <0 or 1-200> | speedb <0 or 1-200> | "
                 "reseta | resetb | reset | reboot | "
                 "led on | led off | stat | stat reset | help\r\n" );
         break;
@@ -309,7 +322,7 @@ static void CMD_Execute(const char *line)
                    &ss_a,
                    &target_rpm);
 
-        printf("OK reseta\r\n");
+        UART_TX_Printf("OK reseta\r\n");
         break;
     /* B轴复位 */
     case CMD_RESET_B:
@@ -319,7 +332,7 @@ static void CMD_Execute(const char *line)
                    &ss_b,
                    &target_rpm_b);
 
-        printf("OK resetb\r\n");
+        UART_TX_Printf("OK resetb\r\n");
         break;
     /* 全局复位 */
     case CMD_RESET:
@@ -335,21 +348,39 @@ static void CMD_Execute(const char *line)
                    &ss_b,
                    &target_rpm_b);
 
-        printf("OK reset\r\n");
+        UART_TX_Printf("OK reset\r\n");
         break;
     /* MCU重启 */
     case CMD_REBOOT:
-        printf("reboot\r\n");
-        HAL_Delay(20);
-        NVIC_SystemReset();
+        UART_TX_Printf("reboot\r\n");
+        reboot_start_ms = HAL_GetTick();
+        reboot_pending = 1U;
         break;
     /*  查看控制周期统计结果 */
     case CMD_STAT:
         ControlStats_Print(&control_stats);
         break;
+    /* 清空控制周期统计结果 */
     case CMD_STAT_RESET:
         ControlStats_Reset(&control_stats);
-        printf("OK stat reset\r\n");
+        UART_TX_Printf("OK stat reset\r\n");
+        break;
+    /* 查询串口发送统计 */
+    case CMD_TXSTAT:
+    {
+        UART_TX_Stats_t stats = UART_TX_GetStats();
+        UART_TX_Printf("TXSTAT ok=%lu full=%lu format=%lu drop=%lu\r\n",
+                (unsigned long)stats.enqueue_ok,
+                (unsigned long)stats.queue_full,
+                (unsigned long)stats.format_error,
+                (unsigned long)telemetry_drop_count);
+        break;
+    }
+    /* 清空串口发送统计 */
+    case CMD_TXSTAT_RESET:
+        UART_TX_ResetStats();
+        telemetry_drop_count = 0U;
+        UART_TX_Printf("OK txstat reset\r\n");
         break;
 #if FAULT_TEST_ENABLE
     /* A轴故障注入 */
@@ -361,11 +392,11 @@ static void CMD_Execute(const char *line)
             Motor_GetDuty(&motor_a) > 600)
         {
             test_fault_a = 1;
-            printf("OK test fault A\r\n");
+            UART_TX_Printf("OK test fault A\r\n");
         }
         else
         {
-            printf("ERR test condition\r\n");
+            UART_TX_Printf("ERR test condition\r\n");
         }
         break;
     /* B轴故障注入 */
@@ -377,17 +408,17 @@ static void CMD_Execute(const char *line)
             Motor_GetDuty(&motor_b) > 600)
         {
             test_fault_b = 1;
-            printf("OK test fault B\r\n");
+            UART_TX_Printf("OK test fault B\r\n");
         }
         else
         {
-            printf("ERR test condition\r\n");
+            UART_TX_Printf("ERR test condition\r\n");
         }
         break;
 #endif
 
     default:
-        printf("ERR: %s\r\n", line);
+        UART_TX_Printf("ERR: %s\r\n", line);
         break;
     }
 }
@@ -419,12 +450,12 @@ static void UART_ProcessRx(void)
             /* 超长命令 */
             else if (line_overflow)
             {
-                printf("ERR line too long\r\n");
+                UART_TX_Printf("ERR line too long\r\n");
             }
             /* 命令中存在非法零字节 */
             else if (memchr(rx_buf, '\0', rx_len) != NULL)
             {
-                printf("ERR invalid byte\r\n");
+                UART_TX_Printf("ERR invalid byte\r\n");
             }
             /* 正常命令 */
             else
@@ -455,7 +486,7 @@ static void UART_ProcessRx(void)
         rx_len = 0U;
         line_overflow = 0U;
         atomic_store(&rx_state, RX_RECOVER);
-        printf("ERR rx overflow\r\n");
+        UART_TX_Printf("ERR rx overflow\r\n");
     }
 }
 void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
@@ -543,12 +574,12 @@ static void ControlStats_Print(const ControlStats_t *stats)
 {
     if (stats->count == 0U)
     {
-        printf("ERR no samples\r\n");
+        UART_TX_Printf("ERR no samples\r\n");
         return;
     }
     float avg_dt = (float)stats->sum_dt / stats->count;
     uint32_t avg100 = (uint32_t)(avg_dt * 100.0f + 0.5f);
-    printf("STAT count=%lu min=%lu max=%lu avg=%lu.%02lu over50=%lu over55=%lu over60=%lu\r\n",
+    UART_TX_Printf("STAT count=%lu min=%lu max=%lu avg=%lu.%02lu over50=%lu over55=%lu over60=%lu\r\n",
             (unsigned long)stats->count,
             (unsigned long)stats->min_dt,
             (unsigned long)stats->max_dt,
@@ -589,6 +620,7 @@ int main(void)
 
   /* Initialize all configured peripherals */
   MX_GPIO_Init();
+  MX_DMA_Init();
   MX_USART1_UART_Init();
   MX_TIM2_Init();
   MX_TIM4_Init();
@@ -617,6 +649,10 @@ int main(void)
 
   /* 启动串口单字节中断接收 */
   HAL_UART_Receive_IT(&huart1, &rx_byte, 1);
+
+  /* 初始化串口发送队列 */
+  UART_TX_Init();
+
   /* USER CODE END 2 */
 
   /* Infinite loop */
@@ -787,38 +823,64 @@ if (fault_b.locked ||
 	      }
     }
 
-    static uint32_t last_plot = 0;
-    if (HAL_GetTick() - last_plot >= 50)
-    {
-      last_plot = HAL_GetTick();
-      /* actual 打一位小数：用整数拼出小数点，不依赖浮点 printf（新库默认不链） */
-      int32_t a10 = (int32_t)(actual_rpm * 10.0f + 0.5f);
-      int32_t b10 = (int32_t)(actual_rpm_b * 10.0f + 0.5f);
-      if (a10 < 0) a10 = 0;
-      if (b10 < 0) b10 = 0;
-      int32_t target_a10 = (int32_t)(target_rpm * 10.0f + 0.5f);
-      int32_t target_b10 = (int32_t)(target_rpm_b * 10.0f + 0.5f);
+      static uint32_t last_plot = 0;
+      if (HAL_GetTick() - last_plot >= 50 && reboot_pending == 0)
+      {
+          last_plot = HAL_GetTick();
+          if (UART_TX_FreeSlots() > UART_TX_CMD_RESERVE)
+          {
+              /* actual 打一位小数：用整数拼出小数点，不依赖浮点 printf（新库默认不链） */
+              int32_t a10 = (int32_t)(actual_rpm * 10.0f + 0.5f);
+              int32_t b10 = (int32_t)(actual_rpm_b * 10.0f + 0.5f);
+              if (a10 < 0) a10 = 0;
+              if (b10 < 0) b10 = 0;
+              int32_t target_a10 = (int32_t)(target_rpm * 10.0f + 0.5f);
+              int32_t target_b10 = (int32_t)(target_rpm_b * 10.0f + 0.5f);
 
-      /* 12列遥测：双轴控制数据 + 电源状态 + 独立故障 */
-      printf("%d.%d,%d.%d,%d,%d,%d.%d,%d.%d,%d,%d,%d,%d,%d,%d\n",
-              (int)(target_a10 / 10),
-              (int)(target_a10 % 10),
-              (int)(a10 / 10),
-              (int)(a10 % 10),
-              (int)__HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_1),
-              (int)PID_GetIntegral(&pid_a),
-              (int)(target_b10 / 10),
-              (int)(target_b10 % 10),
-              (int)(b10 / 10),
-              (int)(b10 % 10),
-              (int)pwr.state,
-              (int)__HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_3),
-              (int)PID_GetIntegral(&pid_b),
-              (int)fault_a.locked,
-              (int)fault_b.locked,
-              (int)raw12_now);
+              /* 12列遥测：双轴控制数据 + 电源状态 + 独立故障 */
+              UART_TX_Printf("%d.%d,%d.%d,%d,%d,%d.%d,%d.%d,%d,%d,%d,%d,%d,%d\n",
+                            (int)(target_a10 / 10),
+                            (int)(target_a10 % 10),
+                            (int)(a10 / 10),
+                            (int)(a10 % 10),
+                            (int)__HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_1),
+                            (int)PID_GetIntegral(&pid_a),
+                            (int)(target_b10 / 10),
+                            (int)(target_b10 % 10),
+                            (int)(b10 / 10),
+                            (int)(b10 % 10),
+                            (int)pwr.state,
+                            (int)__HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_3),
+                            (int)PID_GetIntegral(&pid_b),
+                            (int)fault_a.locked,
+                            (int)fault_b.locked,
+                            (int)raw12_now);
+          }
+          else
+          {
+              telemetry_drop_count++;
+          }
+      }
+      UART_TX_Process();
+
+    if (reboot_pending == 0U)
+    {
+        if (UART_TX_FreeSlots() >= UART_TX_CMD_RESERVE)
+        {
+            UART_ProcessRx();
+        }
     }
-    UART_ProcessRx();
+    else
+    {
+        uint32_t reboot_now_ms = HAL_GetTick();
+        uint32_t reboot_dt_ms = reboot_now_ms - reboot_start_ms;
+
+        if (UART_TX_IsIdle() || reboot_dt_ms >= REBOOT_TIMEOUT_MS)
+        {
+            NVIC_SystemReset();
+        }
+    }
+
     /* USER CODE END WHILE */
 
     /* USER CODE BEGIN 3 */
@@ -1125,6 +1187,22 @@ static void MX_USART1_UART_Init(void)
   /* USER CODE BEGIN USART1_Init 2 */
 
   /* USER CODE END USART1_Init 2 */
+
+}
+
+/**
+  * Enable DMA controller clock
+  */
+static void MX_DMA_Init(void)
+{
+
+  /* DMA controller clock enable */
+  __HAL_RCC_DMA2_CLK_ENABLE();
+
+  /* DMA interrupt init */
+  /* DMA2_Stream7_IRQn interrupt configuration */
+  HAL_NVIC_SetPriority(DMA2_Stream7_IRQn, 0, 0);
+  HAL_NVIC_EnableIRQ(DMA2_Stream7_IRQn);
 
 }
 

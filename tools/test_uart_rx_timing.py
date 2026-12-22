@@ -10,18 +10,22 @@ from test_uart_rx_burst import Port, HELP_REPLY
 STAT = re.compile(r'STAT count=(\d+) min=(\d+) max=(\d+) avg=(\d+\.\d{2}) over50=(\d+) over55=(\d+) over60=(\d+)')
 
 
+class HostTimingError(RuntimeError):
+    """The PC missed a load slot. Do not use this run for comparison."""
+
+
 def run(port, log):
     buf = bytearray()
     frames = 0
     synced = zero = False
-    last = time.monotonic()
+    last = time.perf_counter()
     replies = []
 
     def collect(deadline):
         nonlocal frames, synced, last
-        while time.monotonic() < deadline:
+        while time.perf_counter() < deadline:
             chunk = port.read()
-            if time.monotonic() - last > 0.6:
+            if time.perf_counter() - last > 0.6:
                 raise RuntimeError('No recent telemetry')
             if not chunk:
                 time.sleep(.002)
@@ -43,7 +47,7 @@ def run(port, log):
                         or any(f[i] != 0 for i in (1, 2, 3, 5, 7, 8, 9, 10))
                         or (zero and (f[0] != 0 or f[4] != 0))):
                     raise RuntimeError('Check CUT / telemetry: ' + line)
-                last = time.monotonic()
+                last = time.perf_counter()
                 frames += 1
 
     def send(s):
@@ -55,31 +59,49 @@ def run(port, log):
             raise RuntimeError(f'{len(replies)} replies, expected {len(expected)}; see raw log')
         replies.clear()
 
-    collect(time.monotonic()+1)
+    collect(time.perf_counter()+1)
     if frames < 5 or replies:
         raise RuntimeError('Bad preflight')
     send('reset\n')
-    collect(time.monotonic()+.35)
+    collect(time.perf_counter()+.35)
     check(['OK reset'])
     zero = True
     send('help\n')
-    collect(time.monotonic()+.35)
+    collect(time.perf_counter()+.35)
     check([HELP_REPLY])
     print('CUT and firmware help checked')
     for name, copies in [('baseline', 0), ('single', 1), ('burst3', 3)]:
         print('Running', name, flush=True)
         log('PHASE', name)
         send('stat reset\n')
-        start = time.monotonic()
+        start = time.perf_counter()
         collect(start+.25)
         check(['OK stat reset'])
         for k in range(120):
+            due = start + .25 + k*.1
+            deadline = due + .1
+
+            def guard(stage, target):
+                # Reject a disrupted run instead of compressing the load or
+                # attributing an expired receive window to the firmware.
+                late = time.perf_counter() - target
+                if late > .025:
+                    raise HostTimingError(
+                        f'{name} slot {k+1}/120 {stage} late by {late*1000:.1f} ms '
+                        '(limit 25 ms). Rerun; no catch-up writes.')
+
+            guard('start', due)
             if copies:
                 send('help\n'*copies)
-            collect(start+.25+(k+1)*.1)
+                guard('write/log', due)
+            collect(deadline)
+            guard('collect', deadline)
+            if len(replies) != copies:
+                raise RuntimeError(f'{name} slot {k+1}/120: {len(replies)} replies, '
+                                   f'expected {copies}, partial bytes={len(buf)}')
             check([HELP_REPLY]*copies)
         send('stat\n')
-        collect(time.monotonic()+.45)
+        collect(time.perf_counter()+.45)
         match = STAT.fullmatch(replies[0]) if len(replies)==1 else None
         if not match:
             raise RuntimeError('Bad STAT response: '+repr(replies))
@@ -102,10 +124,10 @@ def main():
     path = Path('evidence/uart') / now.strftime('%Y-%m-%d_%H%M%S_%f_uart_rx_timing.jsonl')
     path.parent.mkdir(parents=True, exist_ok=True)
     print('Log:', path.resolve())
-    start = time.monotonic()
+    start = time.perf_counter()
     with path.open('x', encoding='utf-8') as fp:
         def log(event, data):
-            fp.write(json.dumps([round(time.monotonic()-start, 6), event, data])+'\n')
+            fp.write(json.dumps([round(time.perf_counter()-start, 6), event, data])+'\n')
             fp.flush()
         log('BEGIN', [now.isoformat(), args.port, '115200 8N1', 'host elapsed seconds'])
         try:
@@ -114,6 +136,10 @@ def main():
                 frames = run(port, log)
             finally:
                 port.close()
+        except HostTimingError as e:
+            log('HOST_LATE', str(e))
+            print('INVALID HOST_LATE:', e)
+            return 2
         except (RuntimeError, OSError, ValueError, KeyboardInterrupt) as e:
             log('FAIL', repr(e))
             print('FAIL', e)

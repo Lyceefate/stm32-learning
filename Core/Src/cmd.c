@@ -204,5 +204,15 @@ CMD_Result_t CMD_Parse(const char *line)
     {
         result.type = CMD_STAT_RESET;
     }
+    /* 查询串口发送统计 */
+    else if (strcmp(line, "txstat") == 0)
+    {
+        result.type = CMD_TXSTAT;
+    }
+    /* 清空串口发送统计 */
+    else if (strcmp(line, "txstat reset") == 0)
+    {
+        result.type = CMD_TXSTAT_RESET;
+    }
     return result;
 }
