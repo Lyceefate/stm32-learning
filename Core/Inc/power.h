@@ -17,7 +17,7 @@
 
 typedef enum {
   PWR_NORMAL = 0,   /* 供电正常 */
-  PWR_CUT           /* 公共12V断电 */
+  PWR_CUT           /* 供电尚未确认正常或已确认断电，禁止电机输出 */
 } PowerState_t;
 
 typedef struct {

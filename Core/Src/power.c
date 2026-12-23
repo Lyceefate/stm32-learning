@@ -1,9 +1,9 @@
 #include "power.h"
 
-/* 初始化：状态给 NORMAL，上电第一帧再按 raw 判 */
+/* 初始化：状态给 PWR_CUT 连续三帧电压正常进入软启动 */
 void Power_Init(Power_t *p)
 {
-  p->state       = PWR_NORMAL;
+  p->state       = PWR_CUT;
   p->raw         = 0;
   p->cut_cnt     = 0;
   p->ok_cnt      = 0;
