@@ -821,46 +821,44 @@ if (fault_b.locked ||
 	            Motor_SetDuty(&motor_b, (int16_t)out_b);
 	        }
 	      }
+	      if (reboot_pending == 0U)
+	      {
+	          if (UART_TX_FreeSlots() > UART_TX_CMD_RESERVE)
+	          {
+	               /* actual 打一位小数：用整数拼出小数点，不依赖浮点 printf（新库默认不链） */
+	               int32_t a10 = (int32_t)(actual_rpm * 10.0f + 0.5f);
+	               int32_t b10 = (int32_t)(actual_rpm_b * 10.0f + 0.5f);
+	               if (a10 < 0) a10 = 0;
+	               if (b10 < 0) b10 = 0;
+	               int32_t target_a10 = (int32_t)(target_rpm * 10.0f + 0.5f);
+	               int32_t target_b10 = (int32_t)(target_rpm_b * 10.0f + 0.5f);
+
+	               /* 12列遥测：双轴控制数据 + 电源状态 + 独立故障 */
+	               UART_TX_Printf("%d.%d,%d.%d,%d,%d,%d.%d,%d.%d,%d,%d,%d,%d,%d,%d\n",
+	                             (int)(target_a10 / 10),
+	                             (int)(target_a10 % 10),
+	                             (int)(a10 / 10),
+	                             (int)(a10 % 10),
+	                             (int)__HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_1),
+	                             (int)PID_GetIntegral(&pid_a),
+	                             (int)(target_b10 / 10),
+	                             (int)(target_b10 % 10),
+	                             (int)(b10 / 10),
+	                             (int)(b10 % 10),
+	                             (int)pwr.state,
+	                             (int)__HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_3),
+	                             (int)PID_GetIntegral(&pid_b),
+	                             (int)fault_a.locked,
+	                             (int)fault_b.locked,
+	                             (int)raw12_now);
+	           }
+	           else
+	           {
+	               telemetry_drop_count++;
+	           }
+	      }
     }
 
-      static uint32_t last_plot = 0;
-      if (HAL_GetTick() - last_plot >= 50 && reboot_pending == 0)
-      {
-          last_plot = HAL_GetTick();
-          if (UART_TX_FreeSlots() > UART_TX_CMD_RESERVE)
-          {
-              /* actual 打一位小数：用整数拼出小数点，不依赖浮点 printf（新库默认不链） */
-              int32_t a10 = (int32_t)(actual_rpm * 10.0f + 0.5f);
-              int32_t b10 = (int32_t)(actual_rpm_b * 10.0f + 0.5f);
-              if (a10 < 0) a10 = 0;
-              if (b10 < 0) b10 = 0;
-              int32_t target_a10 = (int32_t)(target_rpm * 10.0f + 0.5f);
-              int32_t target_b10 = (int32_t)(target_rpm_b * 10.0f + 0.5f);
-
-              /* 12列遥测：双轴控制数据 + 电源状态 + 独立故障 */
-              UART_TX_Printf("%d.%d,%d.%d,%d,%d,%d.%d,%d.%d,%d,%d,%d,%d,%d,%d\n",
-                            (int)(target_a10 / 10),
-                            (int)(target_a10 % 10),
-                            (int)(a10 / 10),
-                            (int)(a10 % 10),
-                            (int)__HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_1),
-                            (int)PID_GetIntegral(&pid_a),
-                            (int)(target_b10 / 10),
-                            (int)(target_b10 % 10),
-                            (int)(b10 / 10),
-                            (int)(b10 % 10),
-                            (int)pwr.state,
-                            (int)__HAL_TIM_GET_COMPARE(&htim2, TIM_CHANNEL_3),
-                            (int)PID_GetIntegral(&pid_b),
-                            (int)fault_a.locked,
-                            (int)fault_b.locked,
-                            (int)raw12_now);
-          }
-          else
-          {
-              telemetry_drop_count++;
-          }
-      }
       UART_TX_Process();
 
     if (reboot_pending == 0U)
